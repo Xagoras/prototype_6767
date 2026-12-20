@@ -6,6 +6,7 @@ from .document import Document
 from .assignment import Assignment
 from .annotation import AnnotationVersion, Proposition, RelationNode
 from .adjudication import Adjudication, ExportRecord
+from .audit import AuditLog
 
 __all__ = [
     "User",
@@ -18,4 +19,5 @@ __all__ = [
     "RelationNode",
     "Adjudication",
     "ExportRecord",
+    "AuditLog",
 ]

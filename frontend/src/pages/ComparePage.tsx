@@ -6,6 +6,9 @@ import { useEffect, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import { api, errMsg } from '../api/client'
 import DiffPanel from '../components/adjudicate/DiffPanel'
+import DiffHeatmap from '../components/adjudicate/DiffHeatmap'
+import TeachingPanel from '../components/adjudicate/TeachingPanel'
+import ConsistencyCard from '../components/common/ConsistencyCard'
 import type { AnnotationVersion, ComparePayload, Document } from '../types'
 
 export default function ComparePage() {
@@ -16,6 +19,10 @@ export default function ComparePage() {
   const [target, setTarget] = useState<'reference' | 'final'>('final')
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(true)
+  // 热力图与差异清单联动
+  const [heatSeq, setHeatSeq] = useState<number | null>(null)
+  // 讲解模式：展开标准答案逐条讲评
+  const [teachingOn, setTeachingOn] = useState(false)
 
   useEffect(() => {
     if (!documentId) return
@@ -66,25 +73,50 @@ export default function ComparePage() {
             <button className={`link-btn${target === 'reference' ? ' active' : ''}`}
               onClick={() => setTarget('reference')}>与标准答案比对</button>
           </div>
+          <button className={`link-btn${teachingOn ? ' active' : ''}`}
+            onClick={() => setTeachingOn((v) => !v)}>讲解模式</button>
+          <Link to={`/trace/${doc.id}`} className="link-btn">追溯链</Link>
           <Link to={`/tasks/${doc.task_id}`} className="link-btn">返回任务</Link>
         </div>
       </header>
 
       <main className="page-body narrow">
+        <ConsistencyCard documentId={doc.id} />
         {doc.status === 'ADJUDICATED' || doc.status === 'OUTPUT' ? (
           myGroup && (
             <>
               <h2>我的标注 vs {baseGroup ? `${baseGroup.annotator_name}（${baseGroup.kind === 'final' ? '最终版' : '标准答案'}）` : '基准'}</h2>
+              <DiffHeatmap
+                group={myGroup}
+                baseLabel={baseGroup?.annotator_name ?? '基准'}
+                otherLabel="我的标注"
+                selectedSeq={heatSeq}
+                onSelectSeq={setHeatSeq}
+              />
               <DiffPanel
                 group={myGroup}
                 baseLabel={baseGroup?.annotator_name ?? '基准'}
                 otherLabel="我的标注"
+                highlightSeq={heatSeq}
+                onFocusSeq={setHeatSeq}
               />
               {myGroup.granularity_rate != null && (
                 <div className="compare-rate">
                   颗粒度差异率：{Math.round(myGroup.granularity_rate * 100)}%
                   {myGroup.granularity_rate > 0.1 ? '（超过 10% 阈值，请关注切割范围）' : ''}
                 </div>
+              )}
+              {teachingOn && (
+                <TeachingPanel
+                  documentId={doc.id}
+                  highlightSeqs={myGroup.prop_diffs
+                    .filter((d) => d.category !== 'identical' && d.a_seq != null)
+                    .map((d) => d.a_seq as number)}
+                  seqMap={Object.fromEntries(
+                    myGroup.prop_diffs
+                      .filter((d) => d.a_seq != null && d.b_seq != null)
+                      .map((d) => [d.a_seq as number, d.b_seq as number]))}
+                />
               )}
             </>
           )

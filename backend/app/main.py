@@ -3,8 +3,11 @@ import time
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
 
-from .api import adjudication, annotations, assignments, auth, documents, exports, guides, tasks, users
+from .api import (adjudication, annotations, assignments, audit, auth, documents,
+                  exports, guides, meta, tasks, trace, users)
 from .config import DATA_DIR
 from .database import Base, engine
 
@@ -28,12 +31,52 @@ app.include_router(assignments.router, prefix="/api")
 app.include_router(annotations.router, prefix="/api")
 app.include_router(adjudication.router, prefix="/api")
 app.include_router(exports.router, prefix="/api")
+app.include_router(trace.router, prefix="/api")
+app.include_router(meta.router, prefix="/api")
+app.include_router(audit.router, prefix="/api")
 
 
 @app.on_event("startup")
 def on_startup() -> None:
     """启动时自动建表（原型简化，不做迁移工具）。"""
     Base.metadata.create_all(bind=engine)
+    _ensure_version_unique_index()
+    _ensure_teaching_columns()
+
+
+def _ensure_version_unique_index() -> None:
+    """为历史库补建"每文档每用户每类型一个版本"的唯一索引。
+
+    create_all 不会修改已存在的表，故模型上的 UniqueConstraint 只对新建库生效；
+    这里用 CREATE UNIQUE INDEX 幂等补建。历史数据若已存在重复版本则跳过并告警，
+    不阻塞服务启动（重复版本不影响读取，仅影响约束强度）。
+    """
+    try:
+        with engine.begin() as conn:
+            conn.execute(text(
+                "CREATE UNIQUE INDEX IF NOT EXISTS ux_annotation_versions "
+                "ON annotation_versions (document_id, annotator_id, kind)"
+            ))
+    except IntegrityError:
+        print("[warn] annotation_versions 存在重复版本，唯一索引未建立；"
+              "请清理重复数据后重启")
+
+
+def _ensure_teaching_columns() -> None:
+    """为历史库补建命题讲评三列（teaching_point / legal_basis / pitfall）。
+
+    与 UniqueConstraint 同理：模型新增列只对新建库生效，
+    已存在的库需幂等 ALTER TABLE ADD COLUMN（重复执行会报错，故先查列）。
+    """
+    cols = ("teaching_point", "legal_basis", "pitfall")
+    with engine.begin() as conn:
+        existing = {
+            row[1] for row in conn.execute(text("PRAGMA table_info(propositions)"))
+        }
+        for col in cols:
+            if col in existing:
+                continue
+            conn.execute(text(f"ALTER TABLE propositions ADD COLUMN {col} TEXT"))
 
 
 @app.get("/api/health")

@@ -14,6 +14,11 @@ class PropositionIn(BaseModel):
     subtype_code: str | None = None
     flagged: bool = False
     flag_note: str = ""
+    # 讲评三要素（仅标准答案版本使用）。None = 本次请求未携带，保留原值；
+    # 传空串 = 显式清空。
+    teaching_point: str | None = None
+    legal_basis: str | None = None
+    pitfall: str | None = None
 
 
 class RelationArgIn(BaseModel):
@@ -52,6 +57,10 @@ class PropositionOut(BaseModel):
     subtype_code: str | None = None
     flagged: bool = False
     flag_note: str = ""
+    # 讲评三要素（讲解模式）：考点 / 法律依据 / 易错点
+    teaching_point: str | None = None
+    legal_basis: str | None = None
+    pitfall: str | None = None
 
 
 class RelationOut(BaseModel):

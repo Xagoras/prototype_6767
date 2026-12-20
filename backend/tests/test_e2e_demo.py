@@ -16,10 +16,9 @@ def test_demo_flow_end_to_end(client, users):
 
     # ---------- 准备：指南 / 任务 / 文书 / 分配 ----------
     guides = client.get("/api/guides", headers=th).json()
-    if guides:
-        guide_id = guides[0]["id"]
-    else:
-        guide_id = client.post("/api/guides", headers=th, json={
+    guide_id = next((g["id"] for g in guides if g["version"] == "v1.1"), None)
+    if guide_id is None:
+        guide_id = client.post("/api/guides", headers=users["admin"]["headers"], json={
             "version": "v1.1", "name": "测试指南",
             "content_text": "测试", "taxonomy": default_taxonomy(),
         }).json()["id"]

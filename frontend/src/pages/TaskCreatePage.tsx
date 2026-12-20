@@ -4,14 +4,23 @@
  * 3 切割确认 → 4 案例信息 + 分配
  */
 import { useEffect, useMemo, useState } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { Link, useNavigate } from 'react-router-dom'
 import { api, errMsg } from '../api/client'
 import ExtractionPreview from '../components/common/ExtractionPreview'
 import SegmentationEditor from '../components/common/SegmentationEditor'
 import UploadDropzone from '../components/common/UploadDropzone'
+import { useToast } from '../stores/toastStore'
+import { codePointLength } from '../utils/charIndex'
 import type { Document, Guide, UploadResult, User } from '../types'
 
 const STEPS = ['基本信息', '上传文档', '提取校正', '切割确认', '信息与分配']
+
+/** 上传结果条目（失败项保留原始文件，供重试） */
+interface UploadItem {
+  text: string
+  ok: boolean
+  file?: File
+}
 
 /** 原始判决书的案例信息字段 */
 const JUDGMENT_FIELDS = ['案号', '裁判法院', '法院层级', '审级', '裁判日期', '案件性质', '案由', '裁判结果类型']
@@ -20,6 +29,7 @@ const CASE_FIELDS = ['案例类型', '案件名称', '发布时间', '入库编�
 
 export default function TaskCreatePage() {
   const navigate = useNavigate()
+  const toast = useToast()
   const [step, setStep] = useState(0)
   const [guides, setGuides] = useState<Guide[]>([])
   const [users, setUsers] = useState<User[]>([])
@@ -37,7 +47,7 @@ export default function TaskCreatePage() {
   // 步骤 1
   const [pasteText, setPasteText] = useState('')
   const [pasteName, setPasteName] = useState('')
-  const [uploadResults, setUploadResults] = useState<string[]>([])
+  const [uploadResults, setUploadResults] = useState<UploadItem[]>([])
 
   // 步骤 4：每文档的案例信息与分配（key: docId）
   const [caseInfos, setCaseInfos] = useState<Record<number, Record<string, string>>>({})
@@ -55,6 +65,7 @@ export default function TaskCreatePage() {
       const r = await api.post('/tasks', { name, guide_id: guideId, annotators_per_doc: annotatorsPerDoc })
       setTaskId(r.data.id)
       setStep(1)
+      toast.success('任务已创建，请继续上传文档')
     } catch (e) {
       setError(errMsg(e))
     } finally {
@@ -77,22 +88,29 @@ export default function TaskCreatePage() {
       files.forEach((f) => form.append('files', f))
       const r = await api.post(`/tasks/${taskId}/documents/upload`, form)
       const results: UploadResult[] = r.data
-      const msgs: string[] = []
-      for (const res of results) {
+      const items: UploadItem[] = []
+      for (const [i, res] of results.entries()) {
         if (!res.ok || !res.document_id) {
-          msgs.push(`✕ ${res.filename}: ${res.error}`)
+          // 保留原始文件，失败可重试
+          items.push({ text: `✕ ${res.filename}: ${res.error}`, ok: false, file: files[i] })
         } else {
-          msgs.push(`✓ ${res.filename}（${res.extraction_method === 'auto' ? '自动提取成功' : '需人工校正'}）`)
+          items.push({ text: `✓ ${res.filename}（${res.extraction_method === 'auto' ? '自动提取成功' : '需人工校正'}）`, ok: true })
           const doc = await api.get<Document>(`/documents/${res.document_id}`)
           setDocs((prev) => [...prev, doc.data])
         }
       }
-      setUploadResults(msgs)
+      setUploadResults(items)
     } catch (e) {
       setError(errMsg(e))
     } finally {
       setBusy(false)
     }
+  }
+
+  /** 重试单个失败文件 */
+  const retryUpload = async (item: UploadItem) => {
+    if (!item.file) return
+    await handleUpload([item.file])
   }
 
   const handlePaste = async () => {
@@ -103,7 +121,7 @@ export default function TaskCreatePage() {
       const r = await api.post<Document>(`/tasks/${taskId}/documents/text`,
         { name: pasteName, text: pasteText, doc_type: 'judgment' })
       setDocs((prev) => [...prev, r.data])
-      setUploadResults((prev) => [...prev, `✓ 已创建文本文档「${pasteName}」`])
+      setUploadResults((prev) => [...prev, { text: `✓ 已创建文本文档「${pasteName}」`, ok: true }])
       setPasteText(''); setPasteName('')
     } catch (e) {
       setError(errMsg(e))
@@ -135,38 +153,21 @@ export default function TaskCreatePage() {
           await api.patch(`/documents/${doc.id}`, { case_info: info })
         }
       }
-      // 分配：收集所有文档的标注员/裁定者/标准答案标注者
-      const annotatorIds = new Set<number>()
-      const arbiterIds = new Set<number>()
-      const referenceIds = new Set<number>()
+      // 分配：按文档逐个提交（界面是按文档勾选的，
+      // 若把各文档的勾选取并集再一次性分配给全部文档，
+      // 用户以为"只给文档 A 分配"，实际所有文档都被分配了）
       for (const doc of docs) {
         const m = assignMap[doc.id] || {}
         for (const role of ['annotator', 'arbiter', 'reference'] as const) {
-          for (const uid of m[role] || []) {
-            if (role === 'annotator') annotatorIds.add(Number(uid))
-            if (role === 'arbiter') arbiterIds.add(Number(uid))
-            if (role === 'reference') referenceIds.add(Number(uid))
-          }
+          const ids = [...(m[role] || [])].map(Number)
+          if (ids.length === 0) continue
+          await api.post(`/tasks/${taskId}/assignments`, {
+            document_ids: [doc.id], user_ids: ids, roles: [role],
+          })
         }
       }
-      const docIds = docs.map((d) => d.id)
-      // 全局一致的分配（原型简化：所有文档同一批标注员/裁定者；reference 从各文档选择）
-      if (annotatorIds.size > 0) {
-        await api.post(`/tasks/${taskId}/assignments`, {
-          document_ids: docIds, user_ids: [...annotatorIds], roles: ['annotator'],
-        })
-      }
-      if (arbiterIds.size > 0) {
-        await api.post(`/tasks/${taskId}/assignments`, {
-          document_ids: docIds, user_ids: [...arbiterIds], roles: ['arbiter'],
-        })
-      }
-      if (referenceIds.size > 0) {
-        await api.post(`/tasks/${taskId}/assignments`, {
-          document_ids: docIds, user_ids: [...referenceIds], roles: ['reference'],
-        })
-      }
       navigate(`/tasks/${taskId}`)
+      toast.success('案例信息与分配已保存')
     } catch (e) {
       setError(errMsg(e))
     } finally {
@@ -197,43 +198,74 @@ export default function TaskCreatePage() {
     <div className="page">
       <header className="topbar">
         <div className="brand">
-          <a href="/">法律论证标注系统</a> · 创建任务
+          <Link to="/">法律论证标注系统</Link> · 创建任务
         </div>
-        <a href="/" className="link-btn">返回工作台</a>
+        <Link to="/" className="link-btn">返回工作台</Link>
       </header>
 
       <main className="page-body narrow">
         <div className="wizard-steps">
-          {STEPS.map((s, i) => (
-            <span key={s} className={`wizard-step${i === step ? ' active' : ''}${i < step ? ' done' : ''}`}>
-              {i + 1}. {s}
-            </span>
-          ))}
+          {STEPS.map((s, i) => {
+            // 已走过的步骤可回跳查看（步骤 0 除外：任务已创建，再走一遍会重复建任务）
+            const canJump = !!taskId && i > 0 && i < step
+            const cls = `wizard-step${i === step ? ' active' : ''}${i < step ? ' done' : ''}`
+            return canJump ? (
+              <button key={s} type="button" className={`${cls} clickable`}
+                onClick={() => setStep(i)} title={`返回第 ${i + 1} 步：${s}`}>
+                {i + 1}. {s}
+              </button>
+            ) : (
+              <span key={s} className={cls}>{i + 1}. {s}</span>
+            )
+          })}
         </div>
 
         {step === 0 && (
           <div className="wizard-panel">
-            <div className="form-row">
-              <label>任务名称</label>
-              <input value={name} onChange={(e) => setName(e.target.value)} placeholder="如：2026 秋 法律论证标注任务" />
-            </div>
-            <div className="form-row">
-              <label>标注指南（任务创建后不可更换）</label>
-              <select value={guideId ?? ''} onChange={(e) => setGuideId(Number(e.target.value))}>
-                <option value="">请选择</option>
-                {guides.map((g) => (
-                  <option key={g.id} value={g.id}>{g.version} — {g.name || '未命名'}{g.is_active ? '（激活）' : ''}</option>
-                ))}
-              </select>
-            </div>
-            <div className="form-row">
-              <label>每份文档的独立标注人数（双人独立标注默认 2）</label>
-              <input type="number" min={1} max={10} value={annotatorsPerDoc}
-                onChange={(e) => setAnnotatorsPerDoc(Number(e.target.value))} />
-            </div>
-            <button className="primary" disabled={busy || !name.trim() || !guideId} onClick={createTask}>
-              创建任务并继续
-            </button>
+            {taskId ? (
+              <>
+                <h2>基本信息（任务已创建，不可再修改）</h2>
+                <div className="form-row">
+                  <label>任务名称</label>
+                  <input value={name} readOnly />
+                </div>
+                <div className="form-row">
+                  <label>标注指南</label>
+                  <input value={guides.find((g) => g.id === guideId)?.version ?? ''} readOnly />
+                </div>
+                <div className="warn-box">
+                  任务已创建，名称与指南不可更换（指南决定标签体系，改动会使在途标注失效）。
+                  如需修改请新建任务。
+                </div>
+                <button className="primary" style={{ marginTop: 12 }} onClick={() => setStep(1)}>
+                  继续上传文档 →
+                </button>
+              </>
+            ) : (
+              <>
+                <div className="form-row">
+                  <label>任务名称</label>
+                  <input value={name} onChange={(e) => setName(e.target.value)} placeholder="如：2026 秋 法律论证标注任务" />
+                </div>
+                <div className="form-row">
+                  <label>标注指南（任务创建后不可更换）</label>
+                  <select value={guideId ?? ''} onChange={(e) => setGuideId(Number(e.target.value))}>
+                    <option value="">请选择</option>
+                    {guides.map((g) => (
+                      <option key={g.id} value={g.id}>{g.version} — {g.name || '未命名'}{g.is_active ? '（激活）' : ''}</option>
+                    ))}
+                  </select>
+                </div>
+                <div className="form-row">
+                  <label>每份文档的独立标注人数（双人独立标注默认 2）</label>
+                  <input type="number" min={1} max={10} value={annotatorsPerDoc}
+                    onChange={(e) => setAnnotatorsPerDoc(Number(e.target.value))} />
+                </div>
+                <button className="primary" disabled={busy || !name.trim() || !guideId} onClick={createTask}>
+                  创建任务并继续
+                </button>
+              </>
+            )}
           </div>
         )}
 
@@ -254,7 +286,18 @@ export default function TaskCreatePage() {
               添加文本文档
             </button>
             {uploadResults.length > 0 && (
-              <div className="upload-results">{uploadResults.map((m, i) => <div key={i}>{m}</div>)}</div>
+              <div className="upload-results">
+                {uploadResults.map((m, i) => (
+                  <div key={i} className={m.ok ? 'upload-ok' : 'upload-fail'}>
+                    <span>{m.text}</span>
+                    {!m.ok && m.file && (
+                      <button className="mini-btn retry" disabled={busy} onClick={() => void retryUpload(m)}>
+                        重试
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
             )}
             <div style={{ marginTop: 16, display: 'flex', gap: 10 }}>
               <button className="link-btn" onClick={() => setStep(0)}>上一步</button>
@@ -281,7 +324,7 @@ export default function TaskCreatePage() {
             <ExtractionPreview
               text={activeDoc.original_text}
               start={activeDoc.reasoning_start ?? 0}
-              end={activeDoc.reasoning_end ?? activeDoc.original_text.length}
+              end={activeDoc.reasoning_end ?? codePointLength(activeDoc.original_text)}
               method={activeDoc.extraction_method}
               onSave={(s, e) => saveReasoning(activeDoc.id, s, e)}
             />
@@ -336,7 +379,10 @@ export default function TaskCreatePage() {
                     </div>
                   ))}
                 </div>
-                <h3>分配（案例 ↔ 用户 多对多）</h3>
+                <h3>分配（案例 ↔ 用户 多对多）— 仅作用于「{activeDoc?.name}」</h3>
+                <div className="warn-box">
+                  勾选结果只应用于当前文档；如需给其他文档分配不同人员，请先在上方切换文档再设置。
+                </div>
                 <div className="assign-matrix">
                   <div className="assign-col">
                     <b>标注员</b>

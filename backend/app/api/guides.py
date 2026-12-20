@@ -5,10 +5,10 @@
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, status
 from sqlalchemy.orm import Session
 
-from ..auth import get_current_user
+from ..auth import get_current_user, require_admin
 from ..config import MAX_UPLOAD_SIZE
 from ..database import get_db
-from ..models import Guide, User
+from ..models import Guide, Task, User
 from ..schemas.guide import GuideCreate, GuideOut, GuidePreview
 from ..services.parser import parse_file
 from ..services.taxonomy import default_taxonomy, extract_version
@@ -23,9 +23,9 @@ def _guide_out(g: Guide) -> GuideOut:
 @router.post("/import", response_model=GuidePreview)
 async def import_preview(
     file: UploadFile,
-    user: User = Depends(get_current_user),
+    user: User = Depends(require_admin),
 ):
-    """上传指南文件 → 解析并返回预览（UC-01 基本流程 1-5）。"""
+    """上传指南文件 → 解析并返回预览（UC-01 基本流程 1-5）。仅管理员可导入。"""
     data = await file.read()
     if len(data) > MAX_UPLOAD_SIZE:
         raise HTTPException(status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, "文件超过 10MB 限制")
@@ -52,8 +52,8 @@ async def import_preview(
 
 @router.post("", response_model=GuideOut)
 def create_guide(body: GuideCreate, db: Session = Depends(get_db),
-                 user: User = Depends(get_current_user)):
-    """确认保存指南（UC-01 基本流程 6-7）。"""
+                 user: User = Depends(require_admin)):
+    """确认保存指南（UC-01 基本流程 6-7）。仅管理员可写入。"""
     existing = db.query(Guide).filter(Guide.version == body.version).first()
     if existing and not body.overwrite:
         raise HTTPException(
@@ -61,6 +61,16 @@ def create_guide(body: GuideCreate, db: Session = Depends(get_db),
             f"版本 {body.version} 已存在，请选择覆盖、另存为新版本或取消（UC-01 异常流程 A3）",
         )
     if existing:
+        # 已被任务引用的指南不可就地覆盖：覆盖会改写标签体系快照，
+        # 使在途标注的类型编码与指南失配（标签按钮与已有标注对不上），
+        # 且历史任务的"指南版本"无法再追溯到当时的体系。只能另存为新版本。
+        used_by = db.query(Task).filter(Task.guide_id == existing.id).count()
+        if used_by > 0:
+            raise HTTPException(
+                status.HTTP_409_CONFLICT,
+                f"版本 {body.version} 已被 {used_by} 个任务引用，不可覆盖；"
+                f"请另存为新版本（如 {body.version}-r2）",
+            )
         # 覆盖：更新原记录（保留 id，版本追溯不中断）
         existing.name = body.name
         existing.source_filename = body.source_filename
@@ -101,8 +111,8 @@ def get_guide(guide_id: int, db: Session = Depends(get_db),
 
 @router.post("/{guide_id}/activate", response_model=GuideOut)
 def activate_guide(guide_id: int, db: Session = Depends(get_db),
-                   user: User = Depends(get_current_user)):
-    """设为默认激活版本（取消其他激活）。"""
+                   user: User = Depends(require_admin)):
+    """设为默认激活版本（取消其他激活）。仅管理员可切换激活版本。"""
     g = db.get(Guide, guide_id)
     if g is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "指南不存在")

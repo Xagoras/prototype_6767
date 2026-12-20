@@ -1,15 +1,22 @@
 /**
  * 标注指南管理页（UC-01 从文件导入标注指南）。
  * 三步：上传 → 预览确认（版本/正文/taxonomy 校对）→ 保存。
+ *
+ * 指南的导入/保存/激活仅限管理员；其他角色进入本页为只读（可查看标签体系）。
  */
 import { useEffect, useState } from 'react'
+import { Link } from 'react-router-dom'
 import { api, errMsg } from '../api/client'
 import UploadDropzone from '../components/common/UploadDropzone'
+import { useAuthStore } from '../stores/authStore'
+import { guideIsReadOnly } from '../utils/permissions'
 import type { Guide, GuidePreview, Taxonomy } from '../types'
 
 type Step = 'upload' | 'preview'
 
 export default function GuideManagePage() {
+  const { user } = useAuthStore()
+  const isAdmin = !guideIsReadOnly(user)
   const [step, setStep] = useState<Step>('upload')
   const [guides, setGuides] = useState<Guide[]>([])
   const [preview, setPreview] = useState<GuidePreview | null>(null)
@@ -101,18 +108,27 @@ export default function GuideManagePage() {
     <div className="page">
       <header className="topbar">
         <div className="brand">
-          <a href="/">法律论证标注系统</a> · 标注指南
+          <Link to="/">法律论证标注系统</Link> · 标注指南
         </div>
-        <a href="/" className="link-btn">返回工作台</a>
+        <Link to="/" className="link-btn">返回工作台</Link>
       </header>
 
       <main className="page-body narrow">
+        {!isAdmin && (
+          <div className="warn-box">
+            指南的导入、保存与激活版本切换仅限管理员。您当前为只读视图，可以查看各版本的标签体系。
+          </div>
+        )}
         {step === 'upload' && (
           <>
-            <h2>导入标注指南</h2>
-            <UploadDropzone onFiles={onUpload} hint="选择或拖拽指南文件（PDF / Word / 纯文本）" />
-            {busy && <div className="empty-hint">正在解析文件…</div>}
-            {error && <div className="error">{error}</div>}
+            {isAdmin && (
+              <>
+                <h2>导入标注指南</h2>
+                <UploadDropzone onFiles={onUpload} hint="选择或拖拽指南文件（PDF / Word / 纯文本）" />
+                {busy && <div className="empty-hint">正在解析文件…</div>}
+                {error && <div className="error">{error}</div>}
+              </>
+            )}
 
             <h2 style={{ marginTop: 24 }}>已有指南版本</h2>
             {guides.length === 0 && <div className="empty-hint">暂无指南，请先导入</div>}
@@ -127,7 +143,7 @@ export default function GuideManagePage() {
                     <span>{g.created_at.slice(0, 10)}</span>
                   </div>
                   <div style={{ marginTop: 10 }}>
-                    {!g.is_active && (
+                    {isAdmin && !g.is_active && (
                       <button className="link-btn" onClick={() => activate(g.id)}>设为激活版本</button>
                     )}
                     <button className="link-btn" style={{ marginLeft: 8 }}
@@ -153,22 +169,23 @@ export default function GuideManagePage() {
 
         {step === 'preview' && preview && (
           <>
-            <h2>导入预览与确认</h2>
+            <h2>{isAdmin ? '导入预览与确认' : '指南内容查看'}</h2>
             <div className="form-row">
               <label>指南版本（导出数据将引用该版本号）</label>
-              <input value={version} onChange={(e) => setVersion(e.target.value)} placeholder="如 v1.1" />
+              <input value={version} onChange={(e) => setVersion(e.target.value)} placeholder="如 v1.1" readOnly={!isAdmin} />
             </div>
             <div className="form-row">
               <label>指南名称</label>
-              <input value={name} onChange={(e) => setName(e.target.value)} />
+              <input value={name} onChange={(e) => setName(e.target.value)} readOnly={!isAdmin} />
             </div>
 
             <div className="form-row">
-              <label>标签体系 taxonomy（JSON，可校对修改；标注界面的标签按钮由此生成）</label>
+              <label>标签体系 taxonomy（JSON，标注界面的标签按钮由此生成）</label>
               <textarea
                 rows={12}
                 value={taxonomyText}
                 onChange={(e) => setTaxonomyText(e.target.value)}
+                readOnly={!isAdmin}
                 style={{ fontFamily: 'Consolas, monospace', fontSize: 12 }}
               />
               {taxonomyError && <div className="error">{taxonomyError}</div>}
@@ -191,7 +208,9 @@ export default function GuideManagePage() {
             )}
 
             <div style={{ display: 'flex', gap: 10, marginTop: 16 }}>
-              <button className="primary" onClick={() => save(false)} disabled={busy}>确认保存</button>
+              {isAdmin && (
+                <button className="primary" onClick={() => save(false)} disabled={busy}>确认保存</button>
+              )}
               <button className="link-btn" onClick={() => { setStep('upload'); setPreview(null) }}>返回</button>
             </div>
             {error && <div className="error" style={{ marginTop: 8 }}>{error}</div>}

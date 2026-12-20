@@ -14,6 +14,7 @@ import '@xyflow/react/dist/style.css'
 import { toJpeg, toPng, toSvg } from 'html-to-image'
 import type { Node, OnNodesChange } from '@xyflow/react'
 import { api, errMsg } from '../../api/client'
+import ConfirmDialog from '../common/ConfirmDialog'
 import { useAnnotationStore } from '../../stores/annotationStore'
 import { dagreLayout } from '../../utils/layout'
 import { connectedComponents, treeToGraph } from './treeToGraph'
@@ -38,6 +39,7 @@ export default function ArgumentGraph({ onGraphReady }: Props) {
   const canvasRef = useRef<HTMLDivElement>(null)
   const [exporting, setExporting] = useState(false)
   const [exportError, setExportError] = useState('')
+  const [pendingImage, setPendingImage] = useState<'png' | 'jpg' | 'svg' | null>(null)
 
   // 关系树 → 节点/边
   const { allNodes, allEdges, components } = useMemo(() => {
@@ -75,11 +77,15 @@ export default function ArgumentGraph({ onGraphReady }: Props) {
 
   const [nodes, setNodes] = useNodesState(laidOut)
   const [edges, setEdges] = useEdgesState(visibleEdges)
+  // 布局同步的触发计数："重置布局"只改了 graph_layout，
+  // 节点/边 id 集合不变，若只依赖 key 则不会重新布局（按钮点了没反应）
+  const [layoutVersion, setLayoutVersion] = useState(0)
 
   // layout 变化时同步（节点 key 以 props 驱动的简单方案：直接整体替换）
   const key = useMemo(
-    () => visibleNodes.map((n) => n.id).join('|') + '|' + visibleEdges.map((e) => e.id).join('|'),
-    [visibleNodes, visibleEdges],
+    () => visibleNodes.map((n) => n.id).join('|') + '|' +
+          visibleEdges.map((e) => e.id).join('|') + '|' + layoutVersion,
+    [visibleNodes, visibleEdges, layoutVersion],
   )
   useMemo(() => {
     setNodes(dagreLayout(visibleNodes, visibleEdges, store.graphLayout))
@@ -109,6 +115,8 @@ export default function ArgumentGraph({ onGraphReady }: Props) {
     const positions = { ...store.graphLayout.positions }
     for (const id of currentIds) delete positions[id]
     store.updateGraphLayout({ positions })
+    // 触发一次重新布局（否则节点位置仍停留在手动摆放处）
+    setLayoutVersion((v) => v + 1)
   }
 
   /** 导出当前子图为图片（需求 5.1.1：PNG/JPG/SVG），本地下载并登记导出记录 */
@@ -131,9 +139,14 @@ export default function ArgumentGraph({ onGraphReady }: Props) {
       a.download = `${store.doc.name}_论证图.${format}`
       a.click()
       // 登记导出记录（同样触发文档锁定，需求 5.3）
-      await api.post(`/documents/${store.doc.id}/exports/record`, {
-        format, filename: a.download,
-      }).catch(() => { /* 登记失败不阻断下载 */ })
+      // 登记失败不阻断图片下载，但必须让用户知道：未登记 = 文档未锁定
+      try {
+        await api.post(`/documents/${store.doc.id}/exports/record`, {
+          format, filename: a.download,
+        })
+      } catch (e) {
+        setExportError(`图片已下载，但导出记录登记失败：${errMsg(e)}（文档未锁定）`)
+      }
     } catch (e) {
       setExportError(errMsg(e))
     } finally {
@@ -169,13 +182,13 @@ export default function ArgumentGraph({ onGraphReady }: Props) {
         </button>
         {store.kind === 'final' && store.status === 'submitted' && (
           <span className="graph-export-group">
-            <button className="graph-reset link-btn" disabled={exporting} onClick={() => exportImage('png')} title="导出当前子图为 PNG">
+            <button className="graph-reset link-btn" disabled={exporting} onClick={() => setPendingImage('png')} title="导出当前子图为 PNG（导出后文档即锁定）">
               {exporting ? '导出中…' : '导出 PNG'}
             </button>
-            <button className="graph-reset link-btn" disabled={exporting} onClick={() => exportImage('svg')} title="导出当前子图为 SVG">
+            <button className="graph-reset link-btn" disabled={exporting} onClick={() => setPendingImage('svg')} title="导出当前子图为 SVG（导出后文档即锁定）">
               SVG
             </button>
-            <button className="graph-reset link-btn" disabled={exporting} onClick={() => exportImage('jpg')} title="导出当前子图为 JPG">
+            <button className="graph-reset link-btn" disabled={exporting} onClick={() => setPendingImage('jpg')} title="导出当前子图为 JPG（导出后文档即锁定）">
               JPG
             </button>
           </span>
@@ -202,6 +215,27 @@ export default function ArgumentGraph({ onGraphReady }: Props) {
           <Controls showInteractive={false} />
         </ReactFlow>
       </div>
+
+      <ConfirmDialog
+        open={pendingImage !== null}
+        title="确认导出论证图示？"
+        danger
+        confirmText="确认导出"
+        message={
+          <>
+            即将导出当前子图为 {pendingImage?.toUpperCase()} 图片并登记导出记录。
+            <div className="warn-box" style={{ marginTop: 10 }}>
+              登记导出记录会把该文档置为「已锁定」，之后不可修改、不可回退。
+            </div>
+          </>
+        }
+        onConfirm={() => {
+          const fmt = pendingImage
+          setPendingImage(null)
+          if (fmt) void exportImage(fmt)
+        }}
+        onCancel={() => setPendingImage(null)}
+      />
     </div>
   )
 }

@@ -85,6 +85,8 @@ export interface Task {
   // 展示冗余字段
   guide_version?: string
   document_count?: number
+  /** 当前用户是否可管理该任务（管理员或创建者） */
+  can_manage?: boolean
 }
 
 /** 案例信息：按 doc_type 三套字段 */
@@ -135,6 +137,10 @@ export interface Document {
   guide_version_snapshot: string
   status: DocStatus
   created_at: string
+  /** 当前用户在该文档上的角色（annotator/reference/arbiter/creator） */
+  my_role?: string | null
+  /** 当前用户可否导出/定稿该文档（管理员、创建者或该文档裁定者） */
+  can_manage?: boolean
 }
 
 // ---------- 分配 ----------
@@ -206,6 +212,10 @@ export interface Proposition {
   flag_note: string
   /** 序号：按 char_start 排序实时计算（后端返回，不落库） */
   seq?: number
+  /** 讲评三要素（讲解模式，仅标准答案版本使用） */
+  teaching_point?: string | null
+  legal_basis?: string | null
+  pitfall?: string | null
 }
 
 /** 关系参数：命题或嵌套关系节点 */
@@ -254,6 +264,11 @@ export interface PropDiffItem {
   b_type: string | null
   a_subtype: string | null
   b_subtype: string | null
+  /** 码点偏移：供热力图按原文顺序排布色带 */
+  a_start: number | null
+  a_end: number | null
+  b_start: number | null
+  b_end: number | null
 }
 
 export interface RelDiffItem {
@@ -291,4 +306,247 @@ export interface ExportRecord {
   guide_version: string
   created_at: string
   username?: string
+}
+
+// ---------- 接口契约（后端由路由表反射派生） ----------
+
+export interface ContractField {
+  name: string
+  type: string
+  required: boolean
+  description: string
+}
+
+export interface ContractParam {
+  name: string
+  in: 'path' | 'query'
+  type: string
+  required: boolean
+  description: string
+}
+
+export interface ContractAuth {
+  name: string
+  meaning: string
+}
+
+export interface ContractError {
+  code: number
+  message: string
+}
+
+export interface ContractRoute {
+  id: string
+  method: string
+  path: string
+  tag: string
+  tag_title: string
+  handler: string
+  summary: string
+  description: string
+  request_model: string
+  request_fields: ContractField[]
+  response_model: string
+  response_fields: ContractField[]
+  params: ContractParam[]
+  auth: ContractAuth[]
+  infra: string[]
+  errors: ContractError[]
+}
+
+export interface ApiContract {
+  title: string
+  api_version: string
+  generated_at: string
+  total: number
+  by_method: Record<string, number>
+  tags: { tag: string; title: string; count: number }[]
+  routes: ContractRoute[]
+}
+
+// ---------- 模块-代码对照表 ----------
+
+export interface ModuleFile {
+  path: string
+  lines: number
+}
+
+export interface ModulePackage {
+  name: string
+  layer: string
+  side: 'backend' | 'frontend'
+  path: string
+  duty: string
+  depends: string[]
+  key_types: string[]
+  file_count: number
+  line_count: number
+  files: ModuleFile[]
+}
+
+export interface ModuleMap {
+  sdd_reference: string
+  repo_root: string
+  frontend_present: boolean
+  generated_at: string
+  packages: ModulePackage[]
+  totals: { package_count: number; file_count: number; line_count: number }
+}
+
+// ---------- 追溯链 ----------
+
+export interface TraceDocument {
+  id: number
+  name: string
+  doc_type: string
+  status: string
+  guide_version_snapshot: string
+  task_id: number
+}
+
+export interface TraceTask {
+  id: number
+  name: string
+  status: string
+  creator_name: string | null
+}
+
+export interface TraceGuide {
+  id: number
+  version: string
+  name: string
+  is_active: boolean
+}
+
+export interface TraceVersion {
+  id: number
+  kind: string
+  status: string
+  annotator_id: number
+  annotator_name: string | null
+  created_at: string
+  submitted_at: string | null
+}
+
+export interface TraceProposition {
+  id: number
+  seq: number
+  char_start: number
+  char_end: number
+  text: string
+  type_code: string | null
+  subtype_code: string | null
+  flagged: boolean
+}
+
+export interface TraceArg {
+  kind: 'P' | 'R'
+  id: number
+  seq: number | null
+  text: string | null
+  type_code: string | null
+}
+
+export interface TraceRelation {
+  id: number
+  index: number
+  rel_type: string
+  expr: string
+  args: TraceArg[]
+  flagged: boolean
+}
+
+export interface TraceLink {
+  relation_index: number
+  relation_id: number
+  rel_type: string
+  expr: string
+  role: 'upstream' | 'downstream' | 'peer'
+  propositions: TraceProposition[]
+}
+
+export interface TracePayload {
+  document: TraceDocument
+  task: TraceTask
+  guide: TraceGuide | null
+  version: TraceVersion
+  propositions: TraceProposition[]
+  relations: TraceRelation[]
+  focus_seq: number | null
+  links: TraceLink[]
+  visible_versions: TraceVersion[]
+}
+
+// ---------- 讲解模式与一致性反馈 ----------
+/** 标准答案的一条讲评 */
+export interface TeachingNote {
+  seq: number
+  text: string
+  type_code: string | null
+  subtype_code: string | null
+  teaching_point: string | null
+  legal_basis: string | null
+  pitfall: string | null
+}
+
+export interface TeachingPayload {
+  version_id: number
+  kind: string
+  annotator_name: string | null
+  notes: TeachingNote[]
+}
+
+/** 讲评写入项：按命题序号定位 */
+export interface TeachingItem {
+  seq: number
+  teaching_point: string | null
+  legal_basis: string | null
+  pitfall: string | null
+}
+
+/** 一致性反馈中的一条要素级差异 */
+export interface ConsistencyItem {
+  category: string
+  my_seq: number | null
+  my_text: string | null
+  my_type: string | null
+  my_subtype: string | null
+  ref_seq: number | null
+  ref_text: string | null
+  ref_type: string | null
+  ref_subtype: string | null
+}
+
+export interface ConsistencyRelItem {
+  category: string
+  my_expr: string | null
+  ref_expr: string | null
+}
+
+export interface ConsistencyPayload {
+  reference_version_id: number
+  reference_annotator: string | null
+  granularity_rate: number | null
+  threshold_exceeded: boolean
+  type_match_rate: number | null
+  aligned_count: number
+  counts: Record<string, number>
+  relation_counts: Record<string, number>
+  items: ConsistencyItem[]
+  relation_items: ConsistencyRelItem[]
+}
+
+// ---------- 操作日志（审计） ----------
+export interface AuditLogEntry {
+  id: number
+  user_id: number | null
+  username: string | null
+  action: string
+  target_type: string
+  target_id: number | null
+  task_id: number | null
+  document_id: number | null
+  summary: string
+  detail: Record<string, unknown>
+  created_at: string
 }

@@ -11,13 +11,15 @@ from ..schemas.task import TaskCreate, TaskOut, TaskStatusAction, TaskUpdate
 router = APIRouter(prefix="/tasks", tags=["tasks"])
 
 
-def _task_out(db: Session, t: Task) -> TaskOut:
+def _task_out(db: Session, t: Task, user: User | None = None) -> TaskOut:
     out = TaskOut.model_validate(t)
     guide = db.get(Guide, t.guide_id)
     out.guide_version = guide.version if guide else None
     out.document_count = (
         db.query(Document).filter(Document.task_id == t.id).count()
     )
+    if user is not None:
+        out.can_manage = bool(user.is_admin or t.created_by == user.id)
     return out
 
 
@@ -36,7 +38,7 @@ def list_tasks(db: Session = Depends(get_db), user: User = Depends(get_current_u
         .order_by(Task.id.desc())
         .all()
     )
-    return [_task_out(db, t) for t in tasks]
+    return [_task_out(db, t, user) for t in tasks]
 
 
 @router.post("", response_model=TaskOut)
@@ -55,14 +57,19 @@ def create_task(body: TaskCreate, db: Session = Depends(get_db),
     db.add(task)
     db.commit()
     db.refresh(task)
-    return _task_out(db, task)
+    from ..services.audit import record as audit_record
+    audit_record(db, user, "task_create", target_type="task", target_id=task.id,
+                 task_id=task.id, summary=f"创建标注任务：{task.name}",
+                 detail={"guide_id": task.guide_id})
+    db.commit()
+    return _task_out(db, task, user)
 
 
 @router.get("/{task_id}", response_model=TaskOut)
 def get_task(task_id: int, db: Session = Depends(get_db),
              user: User = Depends(get_current_user)):
     task = get_task_or_404(db, task_id)
-    return _task_out(db, task)
+    return _task_out(db, task, user)
 
 
 @router.patch("/{task_id}", response_model=TaskOut)
@@ -76,7 +83,7 @@ def update_task(task_id: int, body: TaskUpdate, db: Session = Depends(get_db),
         task.settings = body.settings
     db.commit()
     db.refresh(task)
-    return _task_out(db, task)
+    return _task_out(db, task, user)
 
 
 @router.post("/{task_id}/status", response_model=TaskOut)
@@ -92,7 +99,19 @@ def change_status(task_id: int, body: TaskStatusAction, db: Session = Depends(ge
     if tgt <= cur:
         raise HTTPException(status.HTTP_409_CONFLICT,
                             f"流程不可回退：当前阶段 {task.status}，无法流转到 {target}")
+    # 不允许跳阶段：CREATED 直接跳到 OUTPUT 会跳过标注与裁定环节
+    if tgt != cur + 1:
+        nxt = TASK_STATUSES[cur + 1] if cur + 1 < len(TASK_STATUSES) else None
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            f"不可跳阶段：当前阶段 {task.status}，下一步应为 {nxt}",
+        )
     task.status = target
     db.commit()
+    from ..services.audit import record as audit_record
+    audit_record(db, user, "task_status", target_type="task", target_id=task.id,
+                 task_id=task.id, summary=f"任务阶段流转：{task.name} → {target}",
+                 detail={"action": body.action, "from": cur, "to": target})
+    db.commit()
     db.refresh(task)
-    return _task_out(db, task)
+    return _task_out(db, task, user)

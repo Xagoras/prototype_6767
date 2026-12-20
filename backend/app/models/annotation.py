@@ -10,7 +10,9 @@
 from datetime import datetime, timezone
 from typing import Any
 
-from sqlalchemy import JSON, Boolean, DateTime, ForeignKey, Integer, String, Text
+from sqlalchemy import (
+    JSON, Boolean, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint,
+)
 from sqlalchemy.orm import Mapped, mapped_column
 
 from ..database import Base
@@ -22,6 +24,12 @@ REL_TYPES = ("S", "A", "J", "M", "I")
 
 class AnnotationVersion(Base):
     __tablename__ = "annotation_versions"
+    # 每人每文档每类型至多一个版本：并发或重复请求不得产生两条同类版本，
+    # 否则"我的版本"取哪一条不确定，且提交判据会被重复版本干扰。
+    __table_args__ = (
+        UniqueConstraint("document_id", "annotator_id", "kind",
+                         name="uq_annotation_version"),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     document_id: Mapped[int] = mapped_column(ForeignKey("documents.id"), index=True)
@@ -62,6 +70,11 @@ class Proposition(Base):
     subtype_code: Mapped[str | None] = mapped_column(String(8), nullable=True)
     flagged: Mapped[bool] = mapped_column(Boolean, default=False)
     flag_note: Mapped[str] = mapped_column(Text, default="")
+    # 讲解模式：标准答案版本的三要素讲评（考点 / 法律依据 / 易错点）。
+    # 与 flag_note 语义分离——后者是"存疑标记"，本组是"教学讲解"。
+    teaching_point: Mapped[str | None] = mapped_column(Text, nullable=True)
+    legal_basis: Mapped[str | None] = mapped_column(Text, nullable=True)
+    pitfall: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime, default=lambda: datetime.now(timezone.utc)
     )

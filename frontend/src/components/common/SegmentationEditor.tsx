@@ -4,6 +4,7 @@
  * 同性质子句是否合并由标注员判断——系统只提供切割候选与操作工具。
  */
 import { useMemo, useState } from 'react'
+import { codePointSlice } from '../../utils/charIndex'
 import type { Segment } from '../../types'
 
 interface Props {
@@ -37,7 +38,7 @@ export default function SegmentationEditor({ segments, reasoningText, onSave }: 
     const merged: Segment = {
       start: sorted[idxs[0]].start,
       end: sorted[idxs[idxs.length - 1]].end,
-      text: reasoningText.slice(sorted[idxs[0]].start, sorted[idxs[idxs.length - 1]].end),
+      text: codePointSlice(reasoningText, sorted[idxs[0]].start, sorted[idxs[idxs.length - 1]].end),
     }
     const removed = new Set(idxs)
     const next = sorted.filter((_, i) => !removed.has(i))
@@ -52,8 +53,8 @@ export default function SegmentationEditor({ segments, reasoningText, onSave }: 
     if (i < 0 || at <= seg.start || at >= seg.end) return
     const next = [...sorted]
     next.splice(i, 1,
-      { start: seg.start, end: at, text: reasoningText.slice(seg.start, at) },
-      { start: at, end: seg.end, text: reasoningText.slice(at, seg.end) },
+      { start: seg.start, end: at, text: codePointSlice(reasoningText, seg.start, at) },
+      { start: at, end: seg.end, text: codePointSlice(reasoningText, at, seg.end) },
     )
     setItems(next)
     setSelected(new Set())

@@ -18,6 +18,11 @@ class PropDiffOut(BaseModel):
     b_type: str | None
     a_subtype: str | None
     b_subtype: str | None
+    # 码点偏移：供热力图按原文顺序排布色带（基准侧 a_*，对照侧 b_*）
+    a_start: int | None = None
+    a_end: int | None = None
+    b_start: int | None = None
+    b_end: int | None = None
 
 
 class RelDiffOut(BaseModel):

@@ -72,20 +72,22 @@ export default function TextPanel({ text, propositions, readOnly = false }: Prop
     for (const p of hits) {
       const localStart = Math.max(p.char_start, lineStart)
       if (localStart > cursor) {
-        parts.push(content.slice(cursor - lineStart, localStart - lineStart))
+        parts.push(codePointSlice(content, cursor - lineStart, localStart - lineStart))
       }
       const localEnd = Math.min(p.char_end, lineEnd)
       const bg = TYPE_COLORS[p.type_code ?? ''] ?? 'transparent'
+      // 子类型编码与大类同名时不重复拼接，避免出现 "SM-SM"
+      const sub = p.subtype_code && p.subtype_code !== p.type_code ? '-' + p.subtype_code : ''
       parts.push(
         <mark key={`m${p.char_start}`} className="prop-mark"
           data-seq={p.seq}
-          style={{ background: bg }} title={`P${p.seq}${p.type_code ? ` · ${p.type_code}${p.subtype_code ? '-' + p.subtype_code : ''}` : ' · 未标类型'}`}>
-          {content.slice(localStart - lineStart, localEnd - lineStart)}
+          style={{ background: bg }} title={`P${p.seq}${p.type_code ? ` · ${p.type_code}${sub}` : ' · 未标类型'}`}>
+          {codePointSlice(content, localStart - lineStart, localEnd - lineStart)}
         </mark>,
       )
       cursor = localEnd
     }
-    if (cursor < lineEnd) parts.push(content.slice(cursor - lineStart))
+    if (cursor < lineEnd) parts.push(codePointSlice(content, cursor - lineStart, lineEnd - lineStart))
     return parts
   }
 

@@ -25,3 +25,6 @@ backend/data/
 *.docx
 *.pdf
 _extract_*.txt
+
+# 例外：版本更新说明随仓库入库
+!docs/版本更新说明-V2.0.docx

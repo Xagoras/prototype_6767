@@ -9,8 +9,9 @@ from app.services.taxonomy import default_taxonomy
 
 def _ensure_guide(client, headers) -> int:
     guides = client.get("/api/guides", headers=headers).json()
-    if guides:
-        return guides[0]["id"]
+    for g in guides:
+        if g["version"] == "v1.1":
+            return g["id"]
     r = client.post("/api/guides", headers=headers, json={
         "version": "v1.1", "name": "测试指南",
         "content_text": "测试", "taxonomy": default_taxonomy(),
@@ -22,7 +23,7 @@ def _ensure_guide(client, headers) -> int:
 def _make_doc(client, users, name):
     th = users["teacher"]["headers"]
     task = client.post("/api/tasks", headers=th,
-                       json={"name": name, "guide_id": _ensure_guide(client, th)}).json()
+                       json={"name": name, "guide_id": _ensure_guide(client, users["admin"]["headers"])}).json()
     text = ("本院认为，依法成立的合同，自成立时生效。当事人应当按照约定全面履行义务。"
             "本案中，原告已依约提供劳务，被告应给付报酬。判决如下：支持原告。")
     doc = client.post(f"/api/tasks/{task['id']}/documents/text", headers=th,

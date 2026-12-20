@@ -53,6 +53,11 @@ def _record_and_lock(db: Session, doc: Document, user: User, fmt: str,
                        format=fmt, filename=filename, guide_version=guide_version)
     db.add(rec)
     doc.status = "OUTPUT"  # 任一导出 → 锁定（流程不可回退）
+    from ..services.audit import record as audit_record
+    audit_record(db, user, "export", target_type="document", target_id=doc.id,
+                 task_id=doc.task_id, document_id=doc.id,
+                 summary=f"导出最终版（{fmt}）· {doc.name}",
+                 detail={"format": fmt, "filename": filename})
     db.commit()
     return rec
 
@@ -96,6 +101,32 @@ def export_document(document_id: int, format: str = "json",
         )
     raise HTTPException(status.HTTP_400_BAD_REQUEST,
                         "格式无效（支持 json / excel；图片导出请在前端图示区操作）")
+
+
+@router.get("/documents/{document_id}/compare-report")
+def compare_report(document_id: int,
+                   db: Session = Depends(get_db),
+                   user: User = Depends(require_document_exporter)):
+    """比对报告（HTML）：差异清单 + 颗粒度差异率 + 裁定理由。
+
+    与最终版导出不同：**不锁定文档**——报告是教学辅助材料，
+    教师取报告不应把文书锁死（用户已确认口径）。仅写一条操作日志。
+    """
+    doc = get_document_or_404(db, document_id)
+    from ..services.audit import record as audit_record
+    from ..services.compare_report import build_compare_report
+    html = build_compare_report(db, doc)
+    fname = f"{doc.name or 'document'}_比对报告"
+    audit_record(db, user, "compare_report", target_type="document",
+                 target_id=doc.id, task_id=doc.task_id, document_id=doc.id,
+                 summary=f"导出比对报告（{doc.name}）")
+    db.commit()
+    return Response(
+        content=html.encode("utf-8"), media_type="text/html; charset=utf-8",
+        headers={"Content-Disposition":
+                 f"attachment; filename=compare_report.html; "
+                 f"filename*=UTF-8''{quote(fname)}.html"},
+    )
 
 
 @router.post("/documents/{document_id}/exports/record")

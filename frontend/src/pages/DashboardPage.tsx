@@ -4,14 +4,16 @@
 import { useEffect, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { api, errMsg } from '../api/client'
+import StatusBadge from '../components/common/StatusBadge'
 import { useAuthStore } from '../stores/authStore'
-import type { Assignment, Task } from '../types'
+import type { Assignment, Guide, Task } from '../types'
 
 export default function DashboardPage() {
   const navigate = useNavigate()
   const { user, logout } = useAuthStore()
   const [tasks, setTasks] = useState<Task[]>([])
   const [myAssigns, setMyAssigns] = useState<Assignment[]>([])
+  const [activeGuide, setActiveGuide] = useState<Guide | null>(null)
   const [error, setError] = useState('')
 
   useEffect(() => {
@@ -22,6 +24,10 @@ export default function DashboardPage() {
     api
       .get<Assignment[]>('/me/assignments')
       .then((r) => setMyAssigns(r.data))
+      .catch(() => {})
+    api
+      .get<Guide[]>('/guides')
+      .then((r) => setActiveGuide(r.data.find((g) => g.is_active) ?? null))
       .catch(() => {})
   }, [])
 
@@ -36,13 +42,52 @@ export default function DashboardPage() {
           </span>
           <Link to="/guides" className="link-btn">标注指南</Link>
           <Link to="/tasks/new" className="link-btn primary-link">＋ 创建任务</Link>
-          <button className="link-btn" onClick={() => { logout(); window.location.href = '/login' }}>
+          <button className="link-btn" onClick={() => { logout(); navigate('/login') }}>
             退出
           </button>
         </div>
       </header>
 
       <main className="page-body">
+        <section className="onboard-card">
+          <div className="onboard-head">
+            <b>三步上手</b>
+            <span className="onboard-guide">
+              当前激活指南：{activeGuide ? `${activeGuide.version} — ${activeGuide.name || '未命名'}` : '暂无（由管理员在「标注指南」中设置）'}
+            </span>
+          </div>
+          <ol className="onboard-steps">
+            <li>
+              <span className="onboard-num">1</span>
+              <span>
+                <b>领取任务</b>
+                <em>在下方「我的任务队列」点击「下一条」，系统按分配结果给出待标注文书</em>
+              </span>
+            </li>
+            <li>
+              <span className="onboard-num">2</span>
+              <span>
+                <b>划选并标注</b>
+                <em>在原文拖选文字 → 选择标签类型 → 在中栏建立支持/反驳关系</em>
+              </span>
+            </li>
+            <li>
+              <span className="onboard-num">3</span>
+              <span>
+                <b>提交</b>
+                <em>保存成功后点「提交标注」，版本转为只读并进入比对与裁定环节</em>
+              </span>
+            </li>
+          </ol>
+          <div className="onboard-links">
+            <Link to="/guides" className="link-btn">查看标注指南</Link>
+            <Link to="/tasks/new" className="link-btn">创建标注任务</Link>
+            <Link to="/api-docs" className="link-btn">接口契约</Link>
+            <Link to="/architecture" className="link-btn">架构自述</Link>
+            <Link to="/audit-logs" className="link-btn">操作日志</Link>
+          </div>
+        </section>
+
         <section>
           <h2>标注任务</h2>
           {error && <div className="error">{error}</div>}
@@ -56,7 +101,7 @@ export default function DashboardPage() {
               <Link to={`/tasks/${t.id}`} key={t.id} className="task-card">
                 <div className="task-card-title">{t.name}</div>
                 <div className="task-card-meta">
-                  <span className={`status-badge status-${t.status}`}>{t.status}</span>
+                  <StatusBadge status={t.status} scope="task" />
                   <span>创建于 {t.created_at.slice(0, 10)}</span>
                 </div>
               </Link>

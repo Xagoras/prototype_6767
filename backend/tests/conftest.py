@@ -24,9 +24,13 @@ def client():
 
 @pytest.fixture(scope="session")
 def users(client):
-    """创建演示用户并返回 {name: {headers, id}}。"""
+    """创建演示用户并返回 {name: {headers, id}}。
+
+    admin 由测试直接置 is_admin=True（注册接口不授予管理员身份），
+    指南写入（导入/保存/激活）仅限管理员，故测试需有一个管理员账号。
+    """
     out = {}
-    for name in ("teacher", "stu1", "stu2", "arbiter"):
+    for name in ("admin", "teacher", "stu1", "stu2", "arbiter"):
         r = client.post("/api/auth/register",
                         json={"username": name, "password": "demo123",
                               "display_name": name})
@@ -34,6 +38,15 @@ def users(client):
         headers = {"Authorization": f"Bearer {r.json()['token']}"}
         me = client.get("/api/auth/me", headers=headers).json()
         out[name] = {"headers": headers, "id": me["id"]}
+    from app.database import SessionLocal
+    from app.models import User
+    db = SessionLocal()
+    try:
+        admin = db.query(User).filter(User.username == "admin").first()
+        admin.is_admin = True
+        db.commit()
+    finally:
+        db.close()
     return out
 
 
@@ -42,11 +55,11 @@ def demo_doc(client, users):
     """创建演示任务 + 文档 + 分配，返回 (doc, task)。"""
     th = users["teacher"]["headers"]
     r = client.get("/api/guides", headers=th)
-    guide_id = r.json()[0]["id"] if r.json() else None
+    guide_id = next((g["id"] for g in r.json() if g["version"] == "v1.1"), None)
     if guide_id is None:
-        # 测试库没有种子指南：创建一份
+        # 测试库没有种子指南：创建一份（指南写入仅管理员）
         from app.services.taxonomy import default_taxonomy
-        r = client.post("/api/guides", headers=th, json={
+        r = client.post("/api/guides", headers=users["admin"]["headers"], json={
             "version": "v1.1", "name": "测试指南",
             "content_text": "测试", "taxonomy": default_taxonomy(),
         })

@@ -67,3 +67,4 @@ class DocumentOut(BaseModel):
     task_status: str | None = None
     guide_version: str | None = None
     my_role: str | None = None  # 当前用户在该文档上的角色（annotator/reference/arbiter/creator）
+    can_manage: bool = False  # 当前用户可否导出/定稿该文档（管理员、创建者或该文档裁定者）

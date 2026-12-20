@@ -8,9 +8,10 @@
  */
 import { create } from 'zustand'
 import { api, errMsg } from '../api/client'
+import { codePointSlice } from '../utils/charIndex'
 import type {
   AnnotationVersion, Document, GraphLayout, Guide, Proposition,
-  RelationNode, RelType, VersionKind,
+  RelationNode, RelType, TeachingItem, TeachingPayload, VersionKind,
 } from '../types'
 
 /** 可撤销快照 */
@@ -22,6 +23,9 @@ interface Snapshot {
 
 const MAX_UNDO = 50
 const SAVE_DEBOUNCE_MS = 1200
+
+/** 保存状态（用于顶栏三态指示） */
+export type SaveState = 'idle' | 'dirty' | 'saving' | 'saved' | 'error'
 
 interface AnnotationState {
   doc: Document | null
@@ -35,6 +39,10 @@ interface AnnotationState {
   graphLayout: GraphLayout
   loading: boolean
   saving: boolean
+  /** 保存状态：idle 未改动 / dirty 有未保存修改 / saving 保存中 / saved 已保存 / error 保存失败 */
+  saveState: SaveState
+  /** 最近一次保存成功的时间（HH:MM） */
+  savedAt: string | null
   lastError: string
   selection: { start: number; end: number; text: string } | null
   selectedPropSeq: number | null
@@ -51,14 +59,22 @@ interface AnnotationState {
   deleteProp: (seq: number) => void
   mergeProps: (seqA: number, seqB: number) => void
   editPropText: (seq: number, text: string) => void
+  /** 讲评批量写入（独立于标注保存：标准答案定稿后仍可补讲评） */
+  saveTeaching: (items: TeachingItem[]) => Promise<boolean>
   addRelation: (type: RelType, args: { kind: 'P' | 'R'; id: number }[]) => void
   updateRelation: (index: number, patch: Partial<RelationNode>) => void
   deleteRelation: (index: number) => void
   updateGraphLayout: (layout: GraphLayout) => void
   undo: () => void
   redo: () => void
-  saveNow: () => Promise<void>
-  submit: () => Promise<void>
+  saveNow: () => Promise<boolean>
+  submit: () => Promise<boolean>
+}
+
+/** 当前时间 HH:MM（保存状态指示用） */
+function nowTime(): string {
+  const d = new Date()
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
 }
 
 function snapshotOf(s: Pick<AnnotationState, 'propositions' | 'relations' | 'graphLayout'>): Snapshot {
@@ -68,6 +84,8 @@ function snapshotOf(s: Pick<AnnotationState, 'propositions' | 'relations' | 'gra
 }
 
 let saveTimer: ReturnType<typeof setTimeout> | null = null
+/** 保存请求串行链：后一次保存排在前一次返回之后，避免响应乱序覆盖内容 */
+let saveChain: Promise<boolean> = Promise.resolve(true)
 
 /**
  * 服务器关系 → 本地形式转换：
@@ -93,12 +111,54 @@ function renumber(props: Proposition[]): Proposition[] {
     .map((p, i) => ({ ...p, seq: i + 1 }))
 }
 
+/**
+ * 删除若干关系后重排剩余关系的 R 下标。
+ *
+ * 关键点：引用了待删关系的节点也必须一并删除，否则它们会留下悬空 R 引用，
+ * 渲染表达式时递归越界导致整页白屏。保留下来的节点之间的引用按新下标重映射。
+ */
+function pruneRelations(all: RelationNode[], removed: Set<number>): RelationNode[] {
+  const toRemove = new Set(removed)
+  let changed = true
+  while (changed) {
+    changed = false
+    all.forEach((r, i) => {
+      if (toRemove.has(i)) return
+      if (r.args.some((a) => a.kind === 'R' && toRemove.has(a.id))) {
+        toRemove.add(i)
+        changed = true
+      }
+    })
+  }
+  const remap = new Map<number, number>()
+  let next = 0
+  all.forEach((_, i) => {
+    if (!toRemove.has(i)) remap.set(i, next++)
+  })
+  return all
+    .filter((_, i) => !toRemove.has(i))
+    .map((r) => ({
+      ...r,
+      args: r.args.map((a) =>
+        a.kind === 'R' ? { ...a, id: remap.get(a.id) ?? a.id } : a),
+    }))
+}
+
+/** 旧命题 seq → 新命题 seq（按命题 id 匹配，id 在重排中稳定） */function seqRemap(oldProps: Proposition[], newProps: Proposition[]): Map<number, number> {
+  const map = new Map<number, number>()
+  for (const old of oldProps) {
+    const target = newProps.find((q) => q.id === old.id)
+    if (target && old.seq != null && target.seq != null) map.set(old.seq, target.seq)
+  }
+  return map
+}
+
 export const useAnnotationStore = create<AnnotationState>((set, get) => {
   /** 压入撤销栈并调度防抖保存 */
   const pushSnapshotAndSave = (newState: Partial<AnnotationState>) => {
     const s = get()
     const undoStack = [...s.undoStack, snapshotOf(s)].slice(-MAX_UNDO)
-    set({ ...newState, undoStack, redoStack: [], canUndo: true, canRedo: false })
+    set({ ...newState, undoStack, redoStack: [], canUndo: true, canRedo: false, saveState: 'dirty' })
     if (saveTimer) clearTimeout(saveTimer)
     saveTimer = setTimeout(() => { void get().saveNow() }, SAVE_DEBOUNCE_MS)
   }
@@ -115,6 +175,8 @@ export const useAnnotationStore = create<AnnotationState>((set, get) => {
     graphLayout: { positions: {} },
     loading: false,
     saving: false,
+    saveState: 'idle',
+    savedAt: null,
     lastError: '',
     selection: null,
     selectedPropSeq: null,
@@ -148,6 +210,7 @@ export const useAnnotationStore = create<AnnotationState>((set, get) => {
           relations: relationsFromServer(ver.data.relations ?? [], props),
           graphLayout: ver.data.graph_layout,
           undoStack: [], redoStack: [], canUndo: false, canRedo: false,
+          saveState: 'idle', savedAt: null,
         })
       } catch (e) {
         set({ lastError: errMsg(e) })
@@ -177,22 +240,21 @@ export const useAnnotationStore = create<AnnotationState>((set, get) => {
     },
 
     deleteProp: (seq) => {
-      const props = get().propositions.filter((p) => p.seq !== seq)
+      const s = get()
+      const props = s.propositions.filter((p) => p.seq !== seq)
       const renumbered = renumber(props)
-      // 旧 seq → 新 seq 映射，用于关系引用重定向
-      const seqMap = new Map<number, number>()
-      get().propositions.forEach((p) => {
-        const target = renumbered.find((q) =>
-          q.char_start === p.char_start && q.char_end === p.char_end)
-        if (target && p.seq) seqMap.set(p.seq, target.seq ?? p.seq)
+      const seqMap = seqRemap(s.propositions, renumbered)
+      // 引用了被删命题的关系连同其引用者一并移除；其余关系的 R 下标必须重排，
+      // 否则会留下悬空引用 → 表达式递归越界 → 整页白屏
+      const dropped = new Set<number>()
+      s.relations.forEach((r, i) => {
+        if (r.args.some((a) => a.kind === 'P' && a.id === seq)) dropped.add(i)
       })
-      const relations = get().relations
-        .filter((r) => !r.args.some((a) => a.kind === 'P' && a.id === seq))
-        .map((r) => ({
-          ...r,
-          args: r.args.map((a) =>
-            a.kind === 'P' ? { ...a, id: seqMap.get(a.id) ?? a.id } : a),
-        }))
+      const relations = pruneRelations(s.relations, dropped).map((r) => ({
+        ...r,
+        args: r.args.map((a) =>
+          a.kind === 'P' ? { ...a, id: seqMap.get(a.id) ?? a.id } : a),
+      }))
       pushSnapshotAndSave({ propositions: renumbered, relations })
     },
 
@@ -205,29 +267,65 @@ export const useAnnotationStore = create<AnnotationState>((set, get) => {
       const end = Math.max(a.char_end, b.char_end)
       const merged: Proposition = {
         ...a, id: -Date.now(), char_start: start, char_end: end,
-        text: s.doc.reasoning_text.slice(start, end),
+        text: codePointSlice(s.doc.reasoning_text, start, end),
         type_code: a.type_code ?? b.type_code,
         subtype_code: a.subtype_code ?? b.subtype_code,
       }
-      const rest = s.propositions.filter((p) => p !== a && p !== b)
+      const rest = s.propositions.filter((p) => p.id !== a.id && p.id !== b.id)
       const renumbered = renumber([...rest, merged])
-      // 旧 seq → 新 seq（按区间内容匹配）
-      const seqMap = new Map<number, number>()
-      for (const old of [...renumber([...rest, merged]), a, b]) {
-        const target = renumbered.find((q) =>
-          q.char_start === old.char_start && q.char_end === old.char_end)
-        if (target && old.seq) seqMap.set(old.seq, target.seq ?? old.seq)
+      // 旧 seq → 新 seq：按命题 id 匹配（区间会因合并而变化，不能按区间匹配）；
+      // 被合并的 a、b 一并指向合并后的新命题序号
+      const seqMap = seqRemap(s.propositions, renumbered)
+      const mergedSeq = renumbered.find((p) => p.id === merged.id)?.seq
+      if (mergedSeq != null) {
+        if (a.seq != null) seqMap.set(a.seq, mergedSeq)
+        if (b.seq != null) seqMap.set(b.seq, mergedSeq)
       }
-      const relations = s.relations.map((r) => ({
-        ...r,
-        args: r.args.map((x) =>
-          x.kind === 'P' ? { ...x, id: seqMap.get(x.id) ?? x.id } : x),
-      }))
+      const relations = s.relations
+        // 合并后 a、b 成为同一命题，同时引用二者的关系退化为自引用，予以移除
+        .filter((r) => !(r.args.some((x) => x.kind === 'P' && x.id === a.seq) &&
+                         r.args.some((x) => x.kind === 'P' && x.id === b.seq)))
+        .map((r) => ({
+          ...r,
+          args: r.args.map((x) =>
+            x.kind === 'P' ? { ...x, id: seqMap.get(x.id) ?? x.id } : x),
+        }))
       pushSnapshotAndSave({ propositions: renumbered, relations })
     },
 
     editPropText: (seq, text) => {
       get().updateProp(seq, { edited_text: text })
+    },
+
+    saveTeaching: async (items) => {
+      const s = get()
+      if (!s.versionId || items.length === 0) return false
+      set({ saving: true, saveState: 'saving' })
+      try {
+        const res = await api.put<TeachingPayload>(`/versions/${s.versionId}/teaching`, { items })
+        const bySeq = new Map((res.data.notes ?? []).map((n) => [n.seq, n]))
+        set({
+          propositions: get().propositions.map((p) => {
+            const n = bySeq.get(p.seq as number)
+            if (!n) return p
+            return {
+              ...p,
+              teaching_point: n.teaching_point,
+              legal_basis: n.legal_basis,
+              pitfall: n.pitfall,
+            }
+          }),
+          lastError: '',
+          saveState: 'saved',
+          savedAt: nowTime(),
+        })
+        return true
+      } catch (e) {
+        set({ lastError: errMsg(e), saveState: 'error' })
+        return false
+      } finally {
+        set({ saving: false })
+      }
     },
 
     addRelation: (type, args) => {
@@ -245,35 +343,10 @@ export const useAnnotationStore = create<AnnotationState>((set, get) => {
     },
 
     deleteRelation: (index) => {
-      const all = get().relations
       // 沿引用链迭代收集全部待删节点：直接引用被删节点者、以及引用了这些节点者
       // （多层嵌套，如 A(p3, S(J(p1,p2),p3)) 删内层 J 时 M/S 链需一并删除），
       // 否则会残留悬空 R 引用 → 关系表达式递归越界崩溃
-      const toRemove = new Set<number>([index])
-      let changed = true
-      while (changed) {
-        changed = false
-        all.forEach((r, i) => {
-          if (toRemove.has(i)) return
-          if (r.args.some((a) => a.kind === 'R' && toRemove.has(a.id))) {
-            toRemove.add(i)
-            changed = true
-          }
-        })
-      }
-      const kept = all.filter((_, i) => !toRemove.has(i))
-      // 旧下标 → 新下标（保留节点间的引用全部落在保留集合内，映射必存在）
-      const remap = new Map<number, number>()
-      let next = 0
-      all.forEach((_, i) => {
-        if (!toRemove.has(i)) remap.set(i, next++)
-      })
-      const cleaned = kept.map((r) => ({
-        ...r,
-        args: r.args.map((a) =>
-          a.kind === 'R' ? { ...a, id: remap.get(a.id) ?? a.id } : a),
-      }))
-      pushSnapshotAndSave({ relations: cleaned })
+      pushSnapshotAndSave({ relations: pruneRelations(get().relations, new Set([index])) })
     },
 
     updateGraphLayout: (layout) => {
@@ -291,6 +364,7 @@ export const useAnnotationStore = create<AnnotationState>((set, get) => {
         redoStack: [...s.redoStack, snapshotOf(s)],
         canUndo: s.undoStack.length > 1,
         canRedo: true,
+        saveState: 'dirty',
       })
       if (saveTimer) clearTimeout(saveTimer)
       saveTimer = setTimeout(() => { void get().saveNow() }, SAVE_DEBOUNCE_MS)
@@ -307,55 +381,89 @@ export const useAnnotationStore = create<AnnotationState>((set, get) => {
         undoStack: [...s.undoStack, snapshotOf(s)],
         canRedo: s.redoStack.length > 1,
         canUndo: true,
+        saveState: 'dirty',
       })
       if (saveTimer) clearTimeout(saveTimer)
       saveTimer = setTimeout(() => { void get().saveNow() }, SAVE_DEBOUNCE_MS)
     },
 
-    saveNow: async () => {
-      const s = get()
+    saveNow: async (): Promise<boolean> => {
       if (saveTimer) { clearTimeout(saveTimer); saveTimer = null }
-      if (!s.versionId || !s.editable) return
-      set({ saving: true })
-      try {
-        const props = renumber(s.propositions)
-        const payload = {
-          propositions: props.map((p) => ({
-            char_start: p.char_start, char_end: p.char_end, text: p.text,
-            edited_text: p.edited_text, type_code: p.type_code,
-            subtype_code: p.subtype_code, flagged: p.flagged, flag_note: p.flag_note,
-          })),
-          relations: s.relations.map((r) => ({
-            rel_type: r.rel_type, args: r.args, note: r.note,
-            flagged: r.flagged, flag_note: r.flag_note,
-          })),
-          graph_layout: s.graphLayout,
+      const s = get()
+      if (!s.versionId || !s.editable) return false
+      // 串行化保存：上一次请求未返回时排队，避免并发响应乱序覆盖内容
+      const run = async (): Promise<boolean> => {
+        const cur = get()
+        set({ saving: true, saveState: 'saving' })
+        try {
+          const props = renumber(cur.propositions)
+          const payload = {
+            propositions: props.map((p) => ({
+              char_start: p.char_start, char_end: p.char_end, text: p.text,
+              edited_text: p.edited_text, type_code: p.type_code,
+              subtype_code: p.subtype_code, flagged: p.flagged, flag_note: p.flag_note,
+              teaching_point: p.teaching_point ?? null,
+              legal_basis: p.legal_basis ?? null,
+              pitfall: p.pitfall ?? null,
+            })),
+            relations: cur.relations.map((r) => ({
+              rel_type: r.rel_type, args: r.args, note: r.note,
+              flagged: r.flagged, flag_note: r.flag_note,
+            })),
+            graph_layout: cur.graphLayout,
+          }
+          // 记录本次发送的内容引用：响应回来时若本地已被再次编辑，
+          // 就不能用响应覆盖（那会把用户刚做的编辑回退掉）
+          const sentProps = cur.propositions
+          const sentRels = cur.relations
+          const sentLayout = cur.graphLayout
+          const res = await api.put<AnnotationVersion>(`/versions/${cur.versionId}/content`, payload)
+          const now = get()
+          if (now.propositions !== sentProps || now.relations !== sentRels
+              || now.graphLayout !== sentLayout) {
+            // 保存期间用户又编辑了：保留本地新内容（防抖会再存一次）
+            set({ status: res.data.status, lastError: '', saveState: 'dirty' })
+            return true
+          }
+          const savedProps = renumber(res.data.propositions ?? [])
+          set({
+            propositions: savedProps,
+            relations: relationsFromServer(res.data.relations ?? [], savedProps),
+            graphLayout: res.data.graph_layout,
+            status: res.data.status,
+            lastError: '',
+            saveState: 'saved',
+            savedAt: nowTime(),
+          })
+          return true
+        } catch (e) {
+          set({ lastError: errMsg(e), saveState: 'error' })
+          return false
+        } finally {
+          set({ saving: false })
         }
-        const res = await api.put<AnnotationVersion>(`/versions/${s.versionId}/content`, payload)
-        const savedProps = renumber(res.data.propositions ?? [])
-        set({
-          propositions: savedProps,
-          relations: relationsFromServer(res.data.relations ?? [], savedProps),
-          graphLayout: res.data.graph_layout,
-          status: res.data.status,
-          lastError: '',
-        })
-      } catch (e) {
-        set({ lastError: errMsg(e) })
-      } finally {
-        set({ saving: false })
       }
+      const task = saveChain.then(run, run)
+      saveChain = task
+      return task
     },
 
-    submit: async () => {
+    submit: async (): Promise<boolean> => {
       const s = get()
-      if (!s.versionId) return
-      await get().saveNow()
+      if (!s.versionId) return false
+      // 保存失败必须阻断提交：提交后版本只读，未落库的编辑将无法找回
+      const saved = await get().saveNow()
+      if (!saved) {
+        set({ lastError: `${get().lastError || '保存失败'}；未提交，请修正后重试` })
+        return false
+      }
       try {
         await api.post(`/versions/${s.versionId}/submit`)
-        set({ status: 'submitted', editable: false })
+        set({ status: 'submitted', editable: false, lastError: '' })
+        return true
       } catch (e) {
         set({ lastError: errMsg(e) })
+        return false
       }
     },
   }

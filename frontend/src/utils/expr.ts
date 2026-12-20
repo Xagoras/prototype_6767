@@ -4,11 +4,19 @@
  */
 import type { RelationNode } from '../types'
 
-/** 生成单个关系的表达式（含嵌套），如 S(M(J(P1,P2,P3),P4),P5) */
-export function relationExpr(index: number, relations: RelationNode[]): string {
+/** 生成单个关系的表达式（含嵌套），如 S(M(J(P1,P2,P3),P4),P5)
+ *
+ * seen 用于环检测：本地数据结构允许出现自引用（若重映射有漏），
+ * 无环检测时会无限递归爆栈、整页白屏。
+ */
+export function relationExpr(index: number, relations: RelationNode[], seen: Set<number> = new Set()): string {
+  if (seen.has(index)) return '⟳'
   const rel = relations[index]
+  if (!rel) return '?'
+  const next = new Set(seen)
+  next.add(index)
   const parts = rel.args.map((a) =>
-    a.kind === 'P' ? `P${a.id}` : relationExpr(a.id, relations),
+    a.kind === 'P' ? `P${a.id}` : relationExpr(a.id, relations, next),
   )
   return `${rel.rel_type}(${parts.join(', ')})`
 }
@@ -26,12 +34,16 @@ export function allRootExprs(relations: RelationNode[]): { index: number; expr: 
 }
 
 /** 生成单个根关系的嵌套对象树（导出用） */
-export function relationTree(index: number, relations: RelationNode[]): Record<string, unknown> {
+export function relationTree(index: number, relations: RelationNode[], seen: Set<number> = new Set()): Record<string, unknown> {
+  if (seen.has(index)) return { type: 'CYCLE', args: [] }
   const rel = relations[index]
+  if (!rel) return { type: 'UNKNOWN', args: [] }
+  const next = new Set(seen)
+  next.add(index)
   return {
     type: rel.rel_type,
     args: rel.args.map((a) =>
-      a.kind === 'P' ? { proposition_seq: a.id } : relationTree(a.id, relations),
+      a.kind === 'P' ? { proposition_seq: a.id } : relationTree(a.id, relations, next),
     ),
   }
 }

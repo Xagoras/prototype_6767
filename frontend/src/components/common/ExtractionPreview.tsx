@@ -3,6 +3,7 @@
  * 全文按行渲染；自动提取区间高亮；每行悬停可"设为起点/终点"调整边界。
  */
 import { useMemo, useState } from 'react'
+import { codePointLength } from '../../utils/charIndex'
 
 interface Props {
   text: string
@@ -17,13 +18,14 @@ export default function ExtractionPreview({ text, start, end, method, onSave }: 
   const [draftEnd, setDraftEnd] = useState(end)
   const [busy, setBusy] = useState(false)
 
-  // 按行切分，记录每行的码点偏移
+  // 按行切分，记录每行的码点偏移（与后端 Python str 切片口径一致）
   const lines = useMemo(() => {
     const result: { start: number; end: number; content: string }[] = []
     let pos = 0
     for (const line of text.split('\n')) {
-      result.push({ start: pos, end: pos + line.length, content: line })
-      pos += line.length + 1
+      const len = codePointLength(line)
+      result.push({ start: pos, end: pos + len, content: line })
+      pos += len + 1
     }
     return result
   }, [text])
@@ -47,9 +49,9 @@ export default function ExtractionPreview({ text, start, end, method, onSave }: 
           <em className="extraction-method">{method === 'auto' ? '自动提取' : method === 'manual_corrected' ? '人工校正' : '需人工确定'}</em>
         </span>
         <span className="extraction-actions">
-          <input type="number" value={draftStart} min={0} max={text.length}
+          <input type="number" value={draftStart} min={0} max={codePointLength(text)}
             onChange={(e) => setDraftStart(Number(e.target.value))} title="起点偏移" />
-          <input type="number" value={draftEnd} min={0} max={text.length}
+          <input type="number" value={draftEnd} min={0} max={codePointLength(text)}
             onChange={(e) => setDraftEnd(Number(e.target.value))} title="终点偏移" />
           <button className="link-btn" disabled={!dirty || busy || draftEnd <= draftStart}
             onClick={save}>

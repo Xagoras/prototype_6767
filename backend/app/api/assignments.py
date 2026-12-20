@@ -58,6 +58,13 @@ def batch_assign(task_id: int, body: AssignmentBatchCreate,
                 created.append(a)
         if doc.status == "CREATED":
             doc.status = "ASSIGNED"
+    from ..services.audit import record as audit_record
+    if created:
+        audit_record(db, user, "assign", target_type="task", target_id=task_id,
+                     task_id=task_id,
+                     summary=f"分配标注：{len(created)} 条记录",
+                     detail={"roles": body.roles, "user_ids": body.user_ids,
+                             "document_ids": body.document_ids})
     db.commit()
     return [_assign_out(db, a) for a in created]
 
@@ -82,6 +89,11 @@ def delete_assignment(assignment_id: int, db: Session = Depends(get_db),
         raise HTTPException(status.HTTP_404_NOT_FOUND, "分配记录不存在")
     task = get_task_or_404(db, a.task_id)
     require_task_creator(task, user)
+    from ..services.audit import record as audit_record
+    audit_record(db, user, "unassign", target_type="assignment",
+                 target_id=a.id, task_id=a.task_id, document_id=a.document_id,
+                 summary="撤销标注分配",
+                 detail={"role": a.role, "user_id": a.user_id})
     db.delete(a)
     db.commit()
     return {"ok": True}

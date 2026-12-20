@@ -6,7 +6,8 @@ export default defineConfig({
   plugins: [react()],
   server: {
     proxy: {
-      '/api': {
+      // 用正则限定为 /api/ 前缀：若写成 '/api'，前端路由 /api-docs 会被误代理到后端
+      '^/api/': {
         target: 'http://localhost:8000',
         changeOrigin: true,
       },

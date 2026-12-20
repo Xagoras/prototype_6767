@@ -32,6 +32,10 @@ def login(body: LoginRequest, db: Session = Depends(get_db)):
     user = db.query(User).filter(User.username == body.username).first()
     if user is None or not verify_password(body.password, user.password_hash):
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "用户名或密码错误")
+    from ..services.audit import record as audit_record
+    audit_record(db, user, "login", target_type="user", target_id=user.id,
+                 summary=f"{user.display_name or user.username} 登录")
+    db.commit()
     return TokenResponse(token=create_access_token(user.id))
 
 

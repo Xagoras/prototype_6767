@@ -6,18 +6,20 @@
 
 ## 技术栈与结构
 
-- **后端** `backend/`：FastAPI + SQLAlchemy 2.0 + SQLite（`backend/data/app.db`）
-  - `app/api/` 9 个路由模块：auth/users/guides/tasks/documents/assignments/annotations/adjudication/exports
-  - `app/models/` 11 张表（见 README 目录结构节）
+- **后端** `backend/`：FastAPI 0.143 + SQLAlchemy 2.x + SQLite（`backend/data/app.db`）
+  - `app/api/` 12 个路由模块：auth/users/guides/tasks/documents/assignments/annotations/
+    adjudication/exports/audit（审计日志）/meta（接口契约）/trace（追溯链）
+  - `app/models/` 12 张表（见 README 目录结构节）
   - `app/services/`：parser（文件解析+文本规范化）、extraction（裁判理由提取）、
     segmentation（颗粒度切割）、expr（关系校验+表达式）、diff（多版本比对）、
-    export_json / export_excel、guards（锁定守卫）、taxonomy（默认标签体系）
+    export_json / export_excel、guards（锁定守卫）、taxonomy（默认标签体系）、
+    audit（操作审计写入）、consistency（一致性反馈）、compare_report（HTML 比对报告）
   - `app/seed.py` 演示数据种子；`seed/` 指南 v1.1 JSON 与文书一 txt
-- **前端** `frontend/`：React 19 + Vite + TS + Zustand + React Flow（@xyflow/react）+ dagre
+- **前端** `frontend/`：React 19 + Vite 8 + TS 6 + Zustand 5 + React Flow（@xyflow/react）+ dagre
   - `src/components/graph/treeToGraph.ts` 关系树→图示转换（核心纯函数，六类嵌套）
-  - `src/stores/annotationStore.ts` 标注状态（undo/redo 快照 + 防抖保存）
+  - `src/stores/annotationStore.ts` 标注状态（undo/redo 快照 + 防抖保存 + 讲评写入）
   - `src/utils/charIndex.ts` 选区码点偏移计算
-  - `src/pages/` 9 个页面；`src/components/` annotate/graph/adjudicate/common 四组
+  - `src/pages/` 13 个页面；`src/components/` annotate/graph/adjudicate/common 四组
 
 ## 常用命令（Windows，Git Bash）
 
@@ -29,13 +31,13 @@
 cd backend && pip install -r requirements.txt
 python -m app.seed --reset          # 重置数据库+演示数据（演示账号密码 demo123）
 python -m uvicorn app.main:app --port 8000
-python -m pytest tests/ -q          # 21 例测试
+python -m pytest tests/ -q          # 62 例测试
 # API 文档：http://localhost:8000/docs
 
 # 前端
 cd frontend && npm install
 npm run dev                          # http://localhost:5173（/api 代理到 8000）
-npm test                             # vitest 13 例（treeToGraph 六类嵌套）
+npm test                             # vitest 43 例（嵌套图示/表达式环检测/删除合并/选区/权限/状态）
 npx tsc -b                           # 编译检查
 ```
 
@@ -62,6 +64,10 @@ npx tsc -b                           # 编译检查
 8. **多角色版本**：同一文档每人一个版本行（annotation_versions，unique(document,user,kind)），
    kind：normal（标注员）/reference（标准答案）/final（裁定）。多角色取版本类型优先级
    annotator > reference（`_version_kind_for`）。
+9. **教学数据后置可见**：讲评（propositions.teaching_point/legal_basis/pitfall）与一致性反馈
+   只在"本人已提交标注"后开放；写讲评仅标准答案持有者/管理者可用。保存是全量替换，
+   讲评必须按 `(char_start, char_end)` 对齐回填，否则被普通保存抹掉。
+10. **审计与业务同事务**：`services/audit.record()` 只 `db.add`，由调用方 commit。
 
 ## 易错点 / 历史 bug
 
@@ -76,8 +82,8 @@ npx tsc -b                           # 编译检查
 
 ## 验证改动
 
-- 后端：`cd backend && python -m pytest tests/ -q`（当前 21 例全过）
-- 前端：`cd frontend && npx tsc -b && npm test`（当前 13 例全过）
+- 后端：`cd backend && python -m pytest tests/ -q`（当前 62 例全过）
+- 前端：`cd frontend && npx tsc -b && npm test`（当前 43 例全过），`npx oxlint src` 无新增告警
 - 端到端：`python -m app.seed --reset` 后用演示账号走 README"演示流程"；
   或 TestClient 脚本模拟（参考 tests/test_flow.py 的四阶段流程）
 
@@ -85,3 +91,17 @@ npx tsc -b                           # 编译检查
 
 - 远程：`https://github.com/Xagoras/prototype_6767`（SSH 不可用，走 HTTPS；`gh` 已登录）
 - 提交信息中文，格式：`M# 主题：内容`；每个里程碑/功能完成即提交推送
+
+## Agent skills
+
+### Issue tracker
+
+Issue 和 spec 存放在本仓库的 GitHub Issues（Xagoras/prototype_6767），统一用 `gh` CLI 操作。详见 `docs/agents/issue-tracker.md`。
+
+### Triage labels
+
+五个标准 triage 角色使用默认标签字符串。详见 `docs/agents/triage-labels.md`。
+
+### Domain docs
+
+Single-context：`GLOSSARY.md` 与 `docs/adr/` 位于仓库根目录。详见 `docs/agents/domain.md`。

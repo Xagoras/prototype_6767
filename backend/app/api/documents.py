@@ -3,7 +3,7 @@ from fastapi import APIRouter, Depends, HTTPException, UploadFile, status
 from sqlalchemy.orm import Session
 
 from ..auth import (
-    get_current_user, get_document_or_404, get_task_or_404,
+    can_manage_document, get_current_user, get_document_or_404, get_task_or_404,
     require_document_participant, require_task_creator,
 )
 from ..config import MAX_UPLOAD_SIZE
@@ -38,6 +38,7 @@ def _doc_out(db: Session, doc: Document, user: User) -> DocumentOut:
         out.my_role = assign.role
     elif task and (task.created_by == user.id or user.is_admin):
         out.my_role = "creator"
+    out.can_manage = can_manage_document(db, user, doc)
     return out
 
 

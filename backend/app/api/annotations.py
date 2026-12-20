@@ -7,7 +7,9 @@
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
-from ..auth import get_current_user, get_document_or_404, get_task_or_404
+from ..auth import (
+    can_manage_document, get_current_user, get_document_or_404, get_task_or_404,
+)
 from ..database import get_db
 from ..models import (
     AnnotationVersion, Assignment, Document, Guide, Proposition,
@@ -16,6 +18,8 @@ from ..models import (
 from ..schemas.annotation import (
     PropositionOut, RelationOut, VersionContentIn, VersionMeta, VersionOut,
 )
+from ..schemas.consistency import ConsistencyOut
+from ..schemas.teaching import TeachingIn, TeachingNoteOut, TeachingOut
 from ..services.expr import build_expr, relation_roots, validate_relations
 from ..services.guards import assert_not_locked
 
@@ -227,17 +231,34 @@ def save_content(version_id: int, payload: VersionContentIn,
     _validate_taxonomy(db, v, payload)
 
     # 命题保存：先清旧，插入新并建立 seq→id 映射
+    # 讲评（teaching_*）按 (char_start, char_end) 对齐保留：请求未携带（None）时沿用原值，
+    # 传空串则显式清空——否则每次全量保存都会抹掉教师写的讲评
+    old_teaching: dict[tuple[int, int], tuple] = {
+        (p.char_start, p.char_end): (p.teaching_point, p.legal_basis, p.pitfall)
+        for p in db.query(Proposition).filter(Proposition.version_id == v.id).all()
+    }
     db.query(Proposition).filter(Proposition.version_id == v.id).delete()
     db.query(RelationNode).filter(RelationNode.version_id == v.id).delete()
     # 命题按 char_start 排序后分配 seq
     props_sorted = sorted(payload.propositions, key=lambda p: p.char_start)
     seq_to_id: dict[int, int] = {}
+    teaching_touched = False
     for seq, p in enumerate(props_sorted, start=1):
+        old = old_teaching.get((p.char_start, p.char_end)) or (None, None, None)
+        teach = (
+            p.teaching_point if p.teaching_point is not None else old[0],
+            p.legal_basis if p.legal_basis is not None else old[1],
+            p.pitfall if p.pitfall is not None else old[2],
+        )
+        if (p.teaching_point is not None or p.legal_basis is not None
+                or p.pitfall is not None):
+            teaching_touched = True
         row = Proposition(
             version_id=v.id, char_start=p.char_start, char_end=p.char_end,
             text=p.text, edited_text=p.edited_text,
             type_code=p.type_code, subtype_code=p.subtype_code,
             flagged=p.flagged, flag_note=p.flag_note,
+            teaching_point=teach[0], legal_basis=teach[1], pitfall=teach[2],
         )
         db.add(row)
         db.flush()
@@ -271,6 +292,12 @@ def save_content(version_id: int, payload: VersionContentIn,
     v.graph_layout = payload.graph_layout
     if doc.status in ("CREATED", "ASSIGNED"):
         doc.status = "ANNOTATING"
+    if teaching_touched and v.kind == "reference":
+        from ..services.audit import record as audit_record
+        audit_record(db, user, "teaching_edit", target_type="version",
+                     target_id=v.id, task_id=doc.task_id, document_id=doc.id,
+                     summary=f"编辑标准答案讲评（{doc.name}）",
+                     detail={"proposition_count": len(props_sorted)})
     db.commit()
     db.refresh(v)
     return _version_out(db, v, user)
@@ -292,18 +319,189 @@ def submit_version(version_id: int, db: Session = Depends(get_db),
     from datetime import datetime, timezone
     v.status = "submitted"
     v.submitted_at = datetime.now(timezone.utc)
-    # 所有 annotator 版本都提交后，文档进入 SUBMITTED（等待裁定）
+    # 所有被分配为标注员的用户都提交了各自的标注版本 → 文档进入 SUBMITTED（等待裁定）
+    # 判据取"被分配为标注员的用户集合"而非"全部 normal 版本"：
+    # 任务创建者/管理员在标注页持有的兜底工作副本不属于分配产物，不得阻塞文档流转。
     if v.kind == "normal":
-        all_normal = (
-            db.query(AnnotationVersion)
-            .filter(AnnotationVersion.document_id == doc.id, AnnotationVersion.kind == "normal")
-            .all()
-        )
-        if all(v2.status == "submitted" for v2 in all_normal) and all_normal:
+        annotator_ids = {
+            a.user_id for a in db.query(Assignment)
+            .filter(Assignment.document_id == doc.id,
+                    Assignment.role == "annotator").all()
+        }
+        # 会话关闭了 autoflush，本次提交的 status 尚未落库，
+        # 因此先取全部 normal 版本再在 Python 层判断状态
+        normal_versions = db.query(AnnotationVersion).filter(
+            AnnotationVersion.document_id == doc.id,
+            AnnotationVersion.kind == "normal").all()
+        submitted_ids = {
+            x.annotator_id for x in normal_versions if x.status == "submitted"
+        }
+        if annotator_ids and annotator_ids.issubset(submitted_ids):
             doc.status = "SUBMITTED"
     # final 工作副本提交 → 裁定定稿
     if v.kind == "final":
         doc.status = "ADJUDICATED"
+    from ..services.audit import record as audit_record
+    audit_record(db, user, "version_submit", target_type="version",
+                 target_id=v.id, task_id=doc.task_id, document_id=doc.id,
+                 summary=f"提交{'标准答案' if v.kind == 'reference' else '标注'}版本"
+                         f"（{doc.name}）",
+                 detail={"kind": v.kind})
     db.commit()
     db.refresh(v)
     return _version_out(db, v, user)
+
+
+@router.put("/versions/{version_id}/teaching", response_model=TeachingOut)
+def save_teaching(version_id: int, payload: TeachingIn,
+                  db: Session = Depends(get_db),
+                  user: User = Depends(get_current_user)):
+    """写入标准答案逐条讲评（讲解模式）。
+
+    讲评是教学层数据，与标注版本是否提交无关：标准答案定稿后仍需补充讲评，
+    因此单独开写入口，且只允许标准答案持有者与文档管理者写。
+    """
+    v = db.get(AnnotationVersion, version_id)
+    if v is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "标注版本不存在")
+    if v.kind not in ("reference", "final"):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "仅标准答案与最终版可写讲评")
+    doc = get_document_or_404(db, v.document_id)
+    if v.annotator_id != user.id and not can_manage_document(db, user, doc):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "无权写入该版本的讲评")
+
+    props = (
+        db.query(Proposition)
+        .filter(Proposition.version_id == v.id)
+        .order_by(Proposition.char_start)
+        .all()
+    )
+    by_seq = {seq: p for seq, p in enumerate(props, start=1)}
+    touched = 0
+    for item in payload.items:
+        p = by_seq.get(item.seq)
+        if p is None:
+            continue
+        p.teaching_point = item.teaching_point
+        p.legal_basis = item.legal_basis
+        p.pitfall = item.pitfall
+        touched += 1
+    from ..services.audit import record as audit_record
+    audit_record(db, user, "teaching_edit", target_type="version",
+                 target_id=v.id, task_id=doc.task_id, document_id=doc.id,
+                 summary=f"写入讲评 {touched} 条（{doc.name}）",
+                 detail={"count": touched, "version_id": v.id})
+    db.commit()
+    db.refresh(v)
+    annotator = db.get(User, v.annotator_id)
+    notes = []
+    for seq, p in enumerate(props, start=1):
+        notes.append(TeachingNoteOut(
+            seq=seq, text=p.text, type_code=p.type_code, subtype_code=p.subtype_code,
+            teaching_point=p.teaching_point, legal_basis=p.legal_basis,
+            pitfall=p.pitfall,
+        ))
+    return TeachingOut(
+        version_id=v.id, kind=v.kind,
+        annotator_name=(annotator.display_name or annotator.username) if annotator else None,
+        notes=notes,
+    )
+
+
+@router.get("/documents/{document_id}/teaching", response_model=TeachingOut)
+def teaching(document_id: int, version_id: int | None = None,
+             db: Session = Depends(get_db),
+             user: User = Depends(get_current_user)):
+    """标准答案逐条讲评（讲解模式）。
+
+    开放条件与 /compare 一致：管理者随时可见；标注员须**本人标注已提交**
+    （提交前不得暴露标准答案及其讲评）。
+    """
+    doc = get_document_or_404(db, document_id)
+    versions = (
+        db.query(AnnotationVersion)
+        .filter(AnnotationVersion.document_id == document_id)
+        .order_by(AnnotationVersion.id)
+        .all()
+    )
+    if not versions:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "该文档还没有任何标注版本")
+    if not can_manage_document(db, user, doc):
+        own_submitted = any(
+            v.annotator_id == user.id and v.status == "submitted" for v in versions)
+        if not own_submitted and doc.status not in ("ADJUDICATED", "OUTPUT"):
+            raise HTTPException(status.HTTP_403_FORBIDDEN,
+                                "请先提交标注，提交后方可查看标准答案讲评")
+
+    target = None
+    if version_id is not None:
+        target = next((v for v in versions if v.id == version_id), None)
+        if target is None:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "标注版本不存在")
+        if target.kind not in ("reference", "final"):
+            raise HTTPException(status.HTTP_403_FORBIDDEN, "仅标准答案与最终版带讲评")
+    else:
+        target = (next((v for v in versions if v.kind == "reference"), None)
+                  or next((v for v in versions if v.kind == "final"), None))
+    if target is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "该文档暂无标准答案版本")
+
+    props = (
+        db.query(Proposition)
+        .filter(Proposition.version_id == target.id)
+        .order_by(Proposition.char_start)
+        .all()
+    )
+    annotator = db.get(User, target.annotator_id)
+    notes = []
+    for seq, p in enumerate(props, start=1):
+        notes.append(TeachingNoteOut(
+            seq=seq, text=p.text, type_code=p.type_code, subtype_code=p.subtype_code,
+            teaching_point=p.teaching_point, legal_basis=p.legal_basis,
+            pitfall=p.pitfall,
+        ))
+    return TeachingOut(
+        version_id=target.id, kind=target.kind,
+        annotator_name=(annotator.display_name or annotator.username) if annotator else None,
+        notes=notes,
+    )
+
+
+@router.get("/documents/{document_id}/consistency", response_model=ConsistencyOut)
+def consistency(document_id: int, db: Session = Depends(get_db),
+                user: User = Depends(get_current_user)):
+    """本人标注与标准答案的一致性反馈（教学支持，评审报告 4.3 第 8 条）。
+
+    开放条件：本人持有该文档的普通标注版本**且已提交**——
+    提交前不得暴露标准答案（沿用 /compare 的既有约束）。
+    """
+    doc = get_document_or_404(db, document_id)
+    own = (
+        db.query(AnnotationVersion)
+        .filter(AnnotationVersion.document_id == document_id,
+                AnnotationVersion.annotator_id == user.id,
+                AnnotationVersion.kind == "normal")
+        .order_by(AnnotationVersion.id.desc())
+        .first()
+    )
+    if own is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "您在该文档没有普通标注版本")
+    if own.status != "submitted":
+        raise HTTPException(status.HTTP_403_FORBIDDEN,
+                            "请先提交标注，提交后方可查看与标准答案的一致性反馈")
+    ref = (
+        db.query(AnnotationVersion)
+        .filter(AnnotationVersion.document_id == document_id,
+                AnnotationVersion.kind == "reference")
+        .order_by(AnnotationVersion.id.desc())
+        .first()
+    )
+    if ref is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "该任务暂无标准答案版本")
+
+    from ..services.consistency import compute_consistency
+    data = compute_consistency(db, doc, own, ref)
+    annotator = db.get(User, ref.annotator_id)
+    data["reference_annotator"] = (
+        (annotator.display_name or annotator.username) if annotator else None)
+    return data

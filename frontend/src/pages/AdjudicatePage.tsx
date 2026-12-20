@@ -10,7 +10,12 @@ import { useEffect, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import { api, errMsg } from '../api/client'
 import DiffPanel from '../components/adjudicate/DiffPanel'
+import DiffHeatmap from '../components/adjudicate/DiffHeatmap'
+import TeachingPanel from '../components/adjudicate/TeachingPanel'
 import VersionColumn from '../components/adjudicate/VersionColumn'
+import ConfirmDialog from '../components/common/ConfirmDialog'
+import StatusBadge from '../components/common/StatusBadge'
+import { canManageDoc } from '../utils/permissions'
 import type { AnnotationVersion, ComparePayload, Document } from '../types'
 
 export default function AdjudicatePage() {
@@ -19,9 +24,14 @@ export default function AdjudicatePage() {
   const [doc, setDoc] = useState<Document | null>(null)
   const [compare, setCompare] = useState<ComparePayload | null>(null)
   const [versions, setVersions] = useState<AnnotationVersion[]>([])
-  const [selectedGroup, setSelectedGroup] = useState(0)
+  const [selectedIdx, setSelectedIdx] = useState<number | null>(null)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
+  const [confirmFinal, setConfirmFinal] = useState(false)
+  // 热力图与差异清单联动：记录当前聚焦的命题序号
+  const [heatSeq, setHeatSeq] = useState<number | null>(null)
+  // 讲解模式：对照标准答案讲评逐条认可或修改
+  const [teachingOn, setTeachingOn] = useState(false)
 
   useEffect(() => {
     if (!documentId) return
@@ -44,6 +54,11 @@ export default function AdjudicatePage() {
 
   const baseGroup = compare?.groups.find((g) => g.version_id === compare.base_version_id)
   const baseVersion = versions.find((v) => v.id === compare?.base_version_id)
+  // 差异清单默认展示"某个版本 vs 基准"：基准与自身无差异，故默认取第一个非基准版本
+  const defaultIdx = compare
+    ? Math.max(0, compare.groups.findIndex((g) => g.version_id !== compare.base_version_id))
+    : 0
+  const selectedGroup = selectedIdx ?? defaultIdx
   const selGroup = compare?.groups[Math.min(selectedGroup, (compare?.groups.length ?? 1) - 1)]
   const selVersion = versions.find((v) => v.id === selGroup?.version_id)
 
@@ -81,15 +96,22 @@ export default function AdjudicatePage() {
       <header className="topbar">
         <div className="brand">
           <Link to="/">法律论证标注系统</Link> · 裁定 · {doc.name}
-          <span className={`status-badge status-${doc.status}`} style={{ marginLeft: 10 }}>{doc.status}</span>
+          <span style={{ marginLeft: 10 }}><StatusBadge status={doc.status} scope="doc" /></span>
         </div>
         <div className="topbar-right">
           {compare.warn_threshold_exceeded && (
             <span className="warn-chip">⚠ 颗粒度差异超过 10% 阈值</span>
           )}
-          <button className="primary" disabled={busy} onClick={createFinal}>
-            生成最终版工作副本并编辑 →
-          </button>
+          {canManageDoc(doc) ? (
+            <button className="primary" disabled={busy} onClick={() => setConfirmFinal(true)}>
+              生成最终版工作副本并编辑 →
+            </button>
+          ) : (
+            <span className="warn-chip">仅裁定者 / 任务创建者可定稿</span>
+          )}
+          <Link to={`/trace/${doc.id}`} className="link-btn">追溯链</Link>
+          <button className={`link-btn${teachingOn ? ' active' : ''}`}
+            onClick={() => setTeachingOn((v) => !v)}>讲解模式</button>
           <Link to={`/tasks/${doc.task_id}`} className="link-btn">返回任务</Link>
         </div>
       </header>
@@ -113,7 +135,7 @@ export default function AdjudicatePage() {
             const v = versions.find((x) => x.id === g.version_id)
             return (
               <div key={g.version_id} className={`adj-col${g.version_id === compare.base_version_id ? ' base' : ''}`}
-                onClick={() => setSelectedGroup(i)}>
+                onClick={() => setSelectedIdx(i)}>
                 <VersionColumn
                   label={`${g.annotator_name ?? '版本'} ${g.kind === 'reference' ? '（标准答案）' : ''}`}
                   kind={g.kind}
@@ -129,7 +151,7 @@ export default function AdjudicatePage() {
             <div className="adj-diff-head">
               差异清单
               <select value={selectedGroup}
-                onChange={(e) => setSelectedGroup(Number(e.target.value))}>
+                onChange={(e) => setSelectedIdx(Number(e.target.value))}>
                 {compare.groups.map((g, i) => (
                   <option key={g.version_id} value={i}>
                     {g.annotator_name}（{g.kind === 'reference' ? '标准答案' : '标注'}）
@@ -137,10 +159,19 @@ export default function AdjudicatePage() {
                 ))}
               </select>
             </div>
+            <DiffHeatmap
+              group={selGroup ?? null}
+              baseLabel={baseGroup ? `${baseGroup.annotator_name}（基准）` : '基准'}
+              otherLabel={selGroup ? `${selGroup.annotator_name}` : '此版本'}
+              selectedSeq={heatSeq}
+              onSelectSeq={setHeatSeq}
+            />
             <DiffPanel
               group={selGroup ?? null}
               baseLabel={baseGroup ? `${baseGroup.annotator_name}（基准）` : '基准'}
               otherLabel={selGroup ? `${selGroup.annotator_name}` : '此版本'}
+              highlightSeq={heatSeq}
+              onFocusSeq={setHeatSeq}
             />
             {baseVersion && selVersion && (
               <div className="adj-tip">
@@ -149,9 +180,30 @@ export default function AdjudicatePage() {
                 完成后提交即定稿。
               </div>
             )}
+            {teachingOn && selGroup && (
+              <TeachingPanel
+                documentId={doc.id}
+                highlightSeqs={selGroup.prop_diffs
+                  .filter((d) => d.category !== 'identical' && d.a_seq != null)
+                  .map((d) => d.a_seq as number)}
+                seqMap={Object.fromEntries(
+                  selGroup.prop_diffs
+                    .filter((d) => d.a_seq != null && d.b_seq != null)
+                    .map((d) => [d.a_seq as number, d.b_seq as number]))}
+              />
+            )}
           </div>
         </div>
       </main>
+
+      <ConfirmDialog
+        open={confirmFinal}
+        title="生成最终版工作副本？"
+        confirmText="生成并编辑"
+        message="将以基准版本（标准答案）为基础生成最终版工作副本，随后在标注页逐条认可或修改。此操作可重复执行，不会锁定文档。"
+        onConfirm={() => { setConfirmFinal(false); void createFinal() }}
+        onCancel={() => setConfirmFinal(false)}
+      />
     </div>
   )
 }

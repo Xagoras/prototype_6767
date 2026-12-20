@@ -54,10 +54,12 @@ export default function PropositionList({ readOnly = false }: Props) {
 
   const labelOf = (p: Proposition) => {
     if (!p.type_code) return <span className="no-type">未标类型</span>
+    // 子类型编码与大类同名时（如 SM 的普通子类型编码就是 SM）不重复拼接，
+    // 否则界面上会出现 "SM-SM" 这类像笔误的标签
+    const sub = p.subtype_code && p.subtype_code !== p.type_code ? `-${p.subtype_code}` : ''
     return (
       <span className="type-tag" style={{ background: TYPE_COLORS[p.type_code] ?? '#eee' }}>
-        {p.type_code}
-        {p.subtype_code ? `-${p.subtype_code}` : ''}
+        {p.type_code}{sub}
       </span>
     )
   }
@@ -68,6 +70,10 @@ export default function PropositionList({ readOnly = false }: Props) {
       {[...topLevel, ...nonProp].map((e) => (
         e.subtypes && e.subtypes.length > 0 ? (
           <optgroup key={e.code} label={e.name}>
+            {/* 有子类型的大类也必须提供"不指定子类型"选项：
+                否则仅标到大类（type_code=SM, subtype_code=null）的命题
+                其 select value 为 "SM|" 而无匹配 option，下拉框显示空白 */}
+            <option value={`${e.code}|`}>{e.code} {e.name}（不指定子类型）</option>
             {e.subtypes.map((s) => (
               <option key={s.code} value={`${e.code}|${s.code}`}>
                 {e.code}-{s.code} {s.name}

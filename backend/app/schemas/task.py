@@ -34,3 +34,4 @@ class TaskOut(BaseModel):
     # 展示冗余字段
     guide_version: str | None = None
     document_count: int = 0
+    can_manage: bool = False  # 当前用户是否可管理该任务（管理员或创建者）

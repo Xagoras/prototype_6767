@@ -156,6 +156,8 @@ def compare_document(
                 a_type=a.type_code if a else None, b_type=b.type_code if b else None,
                 a_subtype=a.subtype_code if a else None,
                 b_subtype=b.subtype_code if b else None,
+                a_start=a.start if a else None, a_end=a.end if a else None,
+                b_start=b.start if b else None, b_end=b.end if b else None,
             ))
 
         # 关系差异（基准 → 本版本 的 seq 映射）
@@ -184,6 +186,19 @@ def adjudicate(document_id: int, body: AdjudicateRequest,
     """以 base 版本为基础生成最终版（若已编辑过 final 工作副本则保留其内容）。"""
     doc = get_document_or_404(db, document_id)
     assert_not_locked(doc)
+    # 裁定前提：该文档至少有一份已提交的标注产出。
+    # 否则等于在无人标注的情况下直接定稿（文档刚创建/刚分配时即可裁定）。
+    has_submitted = (
+        db.query(AnnotationVersion)
+        .filter(AnnotationVersion.document_id == document_id,
+                AnnotationVersion.status == "submitted")
+        .first()
+    ) is not None
+    if not has_submitted:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            "该文档尚无已提交的标注，无法进入裁定；请等待标注员提交后再裁定",
+        )
     base = db.get(AnnotationVersion, body.base_version_id)
     if base is None or base.document_id != document_id:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "基准版本不存在")
@@ -208,7 +223,9 @@ def adjudicate(document_id: int, body: AdjudicateRequest,
                              char_end=p.char_end, text=p.text,
                              edited_text=p.edited_text, type_code=p.type_code,
                              subtype_code=p.subtype_code, flagged=p.flagged,
-                             flag_note=p.flag_note)
+                             flag_note=p.flag_note,
+                             teaching_point=p.teaching_point,
+                             legal_basis=p.legal_basis, pitfall=p.pitfall)
             db.add(np)
             db.flush()
             prop_id_map[p.id] = np.id
@@ -237,6 +254,12 @@ def adjudicate(document_id: int, body: AdjudicateRequest,
                         final_version_id=final.id,
                         chosen_base_version_id=body.base_version_id,
                         note=body.note))
+    from ..services.audit import record as audit_record
+    audit_record(db, user, "adjudicate", target_type="version",
+                 target_id=final.id, task_id=doc.task_id, document_id=document_id,
+                 summary=f"裁定生成最终版工作副本（{doc.name}）",
+                 detail={"base_version_id": body.base_version_id,
+                         "final_version_id": final.id, "note": body.note})
     db.commit()
 
     # 复用 annotations 模块的输出组装
