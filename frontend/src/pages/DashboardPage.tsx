@@ -6,11 +6,14 @@ import { Link, useNavigate } from 'react-router-dom'
 import { api, errMsg } from '../api/client'
 import StatusBadge from '../components/common/StatusBadge'
 import { useAuthStore } from '../stores/authStore'
+import { hasPermission } from '../utils/rolePermissions'
 import type { Assignment, Guide, Task } from '../types'
 
 export default function DashboardPage() {
   const navigate = useNavigate()
   const { user, logout } = useAuthStore()
+  const canManage = hasPermission(user, 'manage')
+  const isAdmin = hasPermission(user, 'admin')
   const [tasks, setTasks] = useState<Task[]>([])
   const [myAssigns, setMyAssigns] = useState<Assignment[]>([])
   const [activeGuide, setActiveGuide] = useState<Guide | null>(null)
@@ -40,8 +43,8 @@ export default function DashboardPage() {
             {user?.display_name || user?.username}
             {user?.is_admin && <em className="admin-tag">管理员</em>}
           </span>
-          <Link to="/guides" className="link-btn">标注指南</Link>
-          <Link to="/tasks/new" className="link-btn primary-link">＋ 创建任务</Link>
+          {canManage && <Link to="/guides" className="link-btn">标注指南</Link>}
+          {canManage && <Link to="/tasks/new" className="link-btn primary-link">＋ 创建任务</Link>}
           <button className="link-btn" onClick={() => { logout(); navigate('/login') }}>
             退出
           </button>
@@ -80,11 +83,11 @@ export default function DashboardPage() {
             </li>
           </ol>
           <div className="onboard-links">
-            <Link to="/guides" className="link-btn">查看标注指南</Link>
-            <Link to="/tasks/new" className="link-btn">创建标注任务</Link>
-            <Link to="/api-docs" className="link-btn">接口契约</Link>
-            <Link to="/architecture" className="link-btn">架构自述</Link>
-            <Link to="/audit-logs" className="link-btn">操作日志</Link>
+            {canManage && <Link to="/guides" className="link-btn">查看标注指南</Link>}
+            {canManage && <Link to="/tasks/new" className="link-btn">创建标注任务</Link>}
+            {isAdmin && <Link to="/api-docs" className="link-btn">接口契约</Link>}
+            {isAdmin && <Link to="/architecture" className="link-btn">架构自述</Link>}
+            {isAdmin && <Link to="/audit-logs" className="link-btn">操作日志</Link>}
           </div>
         </section>
 
@@ -93,7 +96,7 @@ export default function DashboardPage() {
           {error && <div className="error">{error}</div>}
           {tasks.length === 0 && !error && (
             <div className="empty-hint">
-              暂无任务。<Link to="/tasks/new">创建第一个标注任务</Link>，或等待管理员分配。
+              暂无任务。{canManage ? <><Link to="/tasks/new">创建第一个标注任务</Link>，或等待管理员分配。</> : '等待项目负责人分配任务。'}
             </div>
           )}
           <div className="card-grid">

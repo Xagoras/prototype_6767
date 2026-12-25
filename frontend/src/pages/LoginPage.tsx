@@ -5,10 +5,20 @@ import { useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { errMsg } from '../api/client'
 import { useAuthStore } from '../stores/authStore'
+import { homeForUser } from '../utils/rolePermissions'
+
+const demoAccounts = [
+  { username: 'admin', label: '系统管理员' },
+  { username: 'teacher', label: '项目负责人' },
+  { username: 'stu1', label: '标注员' },
+  { username: 'stu2', label: '标注员乙' },
+  { username: 'arbiter', label: '裁定员' },
+  { username: 'practice', label: '练习学生' },
+]
 
 export default function LoginPage() {
   const navigate = useNavigate()
-  const { login, register } = useAuthStore()
+  const { login, register, switchDemoAccount } = useAuthStore()
   const [mode, setMode] = useState<'login' | 'register'>('login')
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
@@ -26,7 +36,20 @@ export default function LoginPage() {
       } else {
         await register(username, password, displayName)
       }
-      navigate('/')
+      navigate(homeForUser(useAuthStore.getState().user))
+    } catch (err) {
+      setError(errMsg(err))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const loginDemo = async (account: string) => {
+    setError('')
+    setBusy(true)
+    try {
+      await switchDemoAccount(account)
+      navigate(homeForUser(useAuthStore.getState().user))
     } catch (err) {
       setError(errMsg(err))
     } finally {
@@ -68,6 +91,10 @@ export default function LoginPage() {
         <button className="primary" disabled={busy}>
           {busy ? '请稍候…' : mode === 'login' ? '登 录' : '注册并登录'}
         </button>
+        {mode === 'login' && <div className="demo-login-area">
+          <div className="demo-login-heading"><span>演示身份</span><small>统一密码 demo123</small></div>
+          <div className="demo-login-buttons">{demoAccounts.map((account) => <button key={account.username} type="button" disabled={busy} onClick={() => void loginDemo(account.username)}>{account.label}</button>)}</div>
+        </div>}
       </form>
     </div>
   )

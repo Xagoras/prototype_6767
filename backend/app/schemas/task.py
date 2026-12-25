@@ -8,6 +8,7 @@ class TaskCreate(BaseModel):
     name: str = Field(min_length=1, max_length=128)
     guide_id: int
     annotators_per_doc: int = Field(default=2, ge=1, le=10)
+    settings: dict = Field(default_factory=dict)
 
 
 class TaskUpdate(BaseModel):

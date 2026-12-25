@@ -3,6 +3,7 @@ node_modules/
 dist/
 __pycache__/
 *.pyc
+*.tsbuildinfo
 .venv/
 venv/
 
@@ -28,3 +29,4 @@ _extract_*.txt
 
 # 例外：版本更新说明随仓库入库
 !docs/版本更新说明-V2.0.docx
+!docs/版本更新说明-V3.0.docx

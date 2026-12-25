@@ -2,7 +2,7 @@
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
-from ..auth import get_current_user, get_task_or_404, require_task_creator
+from ..auth import get_current_user, get_task_or_404, require_project_manager, require_task_creator
 from ..database import get_db
 from ..models import Assignment, Document, Guide, Task, User
 from ..models.task import TASK_STATUSES
@@ -32,18 +32,16 @@ def list_tasks(db: Session = Depends(get_db), user: User = Depends(get_current_u
         .filter(Assignment.user_id == user.id)
         .distinct()
     )
-    tasks = (
-        db.query(Task)
-        .filter(Task.id.in_(owned_ids) | Task.id.in_(joined_ids))
-        .order_by(Task.id.desc())
-        .all()
-    )
+    query = db.query(Task)
+    if not user.is_admin:
+        query = query.filter(Task.id.in_(owned_ids) | Task.id.in_(joined_ids))
+    tasks = query.order_by(Task.id.desc()).all()
     return [_task_out(db, t, user) for t in tasks]
 
 
 @router.post("", response_model=TaskOut)
 def create_task(body: TaskCreate, db: Session = Depends(get_db),
-                user: User = Depends(get_current_user)):
+                user: User = Depends(require_project_manager)):
     """创建标注任务（阶段一入口）。"""
     guide = db.get(Guide, body.guide_id)
     if guide is None:
@@ -53,6 +51,7 @@ def create_task(body: TaskCreate, db: Session = Depends(get_db),
         guide_id=body.guide_id,
         created_by=user.id,
         annotators_per_doc=body.annotators_per_doc,
+        settings=body.settings,
     )
     db.add(task)
     db.commit()

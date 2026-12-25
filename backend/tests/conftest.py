@@ -44,6 +44,11 @@ def users(client):
     try:
         admin = db.query(User).filter(User.username == "admin").first()
         admin.is_admin = True
+        admin.roles = ["system_admin"]
+        teacher = db.query(User).filter(User.username == "teacher").first()
+        teacher.roles = ["project_manager"]
+        teacher.can_adjudicate = True
+        db.query(User).filter(User.username.in_(["stu1", "stu2"])).update({User.roles: ["annotator"]})
         db.commit()
     finally:
         db.close()

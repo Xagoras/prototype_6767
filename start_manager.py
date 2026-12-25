@@ -26,7 +26,9 @@ except (AttributeError, OSError):
 
 ROOT = Path(__file__).resolve().parent
 BACKEND_DIR = ROOT / "backend"
-FRONTEND_DIR = ROOT / "frontend"
+FRONTEND_DIR = ROOT / "frontend-vue"
+VENV_PYTHON = ROOT / ".venv" / "Scripts" / "python.exe"
+BACKEND_PYTHON = str(VENV_PYTHON) if VENV_PYTHON.exists() else sys.executable
 HEARTBEAT_FILE = BACKEND_DIR / "data" / "heartbeat.txt"
 
 APP_URL = "http://localhost:5173"
@@ -101,7 +103,7 @@ def main() -> int:
     procs: list[subprocess.Popen] = []
     try:
         procs.append(subprocess.Popen(
-            [sys.executable, "-m", "uvicorn", "app.main:app",
+            [BACKEND_PYTHON, "-m", "uvicorn", "app.main:app",
              "--host", "127.0.0.1", "--port", "8000", "--log-level", "warning"],
             cwd=str(BACKEND_DIR)))
         print("[2/4] 启动前端（Vite :5173）…")
@@ -118,8 +120,14 @@ def main() -> int:
         print("  [错误] 后端启动失败，请检查 backend 依赖是否已安装（pip install -r requirements.txt）")
         kill_tree(procs)
         return 1
+    seed = subprocess.run(
+        [BACKEND_PYTHON, "-m", "app.secure_seed"],
+        cwd=str(BACKEND_DIR), check=False,
+    )
+    if seed.returncode != 0:
+        print("  [提示] 演示数据初始化失败，可手动运行：python -m app.secure_seed")
     if not wait_http(APP_URL):
-        print("  [错误] 前端启动失败，请检查 frontend 依赖是否已安装（npm install）")
+        print("  [错误] 前端启动失败，请检查 frontend-vue 依赖是否已安装（npm install）")
         kill_tree(procs)
         return 1
     print(f"[4/4] 打开浏览器：{APP_URL}")

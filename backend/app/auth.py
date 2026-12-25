@@ -29,7 +29,7 @@ def verify_password(plain: str, hashed: str) -> bool:
 
 def create_access_token(user_id: int) -> str:
     expire = datetime.now(timezone.utc) + timedelta(hours=ACCESS_TOKEN_EXPIRE_HOURS)
-    payload = {"sub": str(user_id), "exp": expire}
+    payload = {"user_id": int(user_id), "exp": expire}
     return jwt.encode(payload, SECRET_KEY, algorithm=ALGORITHM)
 
 
@@ -42,12 +42,14 @@ def get_current_user(
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "未登录")
     try:
         payload = jwt.decode(credentials.credentials, SECRET_KEY, algorithms=[ALGORITHM])
-        user_id = int(payload["sub"])
+        user_id = int(payload["user_id"])
     except (JWTError, KeyError, ValueError):
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "登录凭证无效或已过期")
     user = db.get(User, user_id)
     if user is None:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "用户不存在")
+    if not user.is_active or user.status != "active":
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "账号已停用")
     return user
 
 
@@ -55,6 +57,12 @@ def require_admin(user: User = Depends(get_current_user)) -> User:
     if not user.is_admin:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "需要管理员权限")
     return user
+
+
+def require_project_manager(user: User = Depends(get_current_user)) -> User:
+    if user.is_admin or "project_manager" in (user.roles or []):
+        return user
+    raise HTTPException(status.HTTP_403_FORBIDDEN, "需要项目负责人权限")
 
 
 def get_document_or_404(db: Session, document_id: int) -> Document:
@@ -92,17 +100,20 @@ def require_task_creator(
 def require_arbiter(
     document_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)
 ) -> User:
-    """裁定者或任务创建者（创建者有权审核定稿）。"""
+    """系统管理员、附加裁定权限或该文档裁定分配者。"""
     doc = get_document_or_404(db, document_id)
-    task = get_task_or_404(db, doc.task_id)
-    if user.is_admin or task.created_by == user.id or _has_role(db, user.id, doc, ("arbiter",)):
+    if can_adjudicate_document(db, user, doc):
         return user
-    raise HTTPException(status.HTTP_403_FORBIDDEN, "仅裁定者或任务创建者可执行此操作")
+    raise HTTPException(status.HTTP_403_FORBIDDEN, "需要裁定权限")
+
+
+def can_adjudicate_document(db: Session, user: User, doc: Document) -> bool:
+    return user.is_admin or user.can_adjudicate or _has_role(db, user.id, doc, ("arbiter",))
 
 
 def can_manage_document(db: Session, user: User, doc: Document) -> bool:
-    """可否管理/导出该文档：管理员、任务创建者、或该文档裁定者。"""
-    if user.is_admin:
+    """可否管理/导出该文档：管理员、任务创建者、或拥有裁定权限的账号。"""
+    if user.is_admin or user.can_adjudicate:
         return True
     task = db.get(Task, doc.task_id)
     if task is not None and task.created_by == user.id:
@@ -111,8 +122,8 @@ def can_manage_document(db: Session, user: User, doc: Document) -> bool:
 
 
 def is_document_participant(db: Session, user: User, doc: Document) -> bool:
-    """是否该文档的参与者：管理员、创建者，或在该文档上有任意分配。"""
-    if user.is_admin:
+    """是否该文档的参与者：管理员、裁定者、创建者或在该文档上有分配。"""
+    if user.is_admin or user.can_adjudicate:
         return True
     task = db.get(Task, doc.task_id)
     if task is not None and task.created_by == user.id:

@@ -7,6 +7,7 @@ from .assignment import Assignment
 from .annotation import AnnotationVersion, Proposition, RelationNode
 from .adjudication import Adjudication, ExportRecord
 from .audit import AuditLog
+from .secure import SecureTask, FormalAnnotation, PracticeCase, PracticeDraft, SecureExportRecord
 
 __all__ = [
     "User",
@@ -20,4 +21,9 @@ __all__ = [
     "Adjudication",
     "ExportRecord",
     "AuditLog",
+    "SecureTask",
+    "FormalAnnotation",
+    "PracticeCase",
+    "PracticeDraft",
+    "SecureExportRecord",
 ]

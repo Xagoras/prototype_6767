@@ -8,6 +8,9 @@ export interface User {
   username: string
   display_name: string
   is_admin: boolean
+  roles: ('system_admin' | 'project_manager' | 'annotator' | 'practice_student')[]
+  can_adjudicate: boolean
+  is_active: boolean
   created_at: string
 }
 
@@ -141,6 +144,7 @@ export interface Document {
   my_role?: string | null
   /** 当前用户可否导出/定稿该文档（管理员、创建者或该文档裁定者） */
   can_manage?: boolean
+  taxonomy?: Taxonomy | null
 }
 
 // ---------- 分配 ----------

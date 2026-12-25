@@ -67,4 +67,8 @@ export const authApi = {
 
 export const usersApi = {
   list: () => api.get<User[]>('/users'),
+  create: (body: { username: string; password: string; display_name: string; roles: string[]; can_adjudicate: boolean }) =>
+    api.post<User>('/users', body),
+  update: (id: number, body: { display_name?: string; roles?: string[]; can_adjudicate?: boolean; is_active?: boolean }) =>
+    api.patch<User>(`/users/${id}`, body),
 }

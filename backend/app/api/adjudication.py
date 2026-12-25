@@ -3,7 +3,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
 from ..auth import (
-    can_manage_document, get_current_user, get_document_or_404,
+    can_adjudicate_document, can_manage_document, get_current_user, get_document_or_404,
     is_document_participant, require_arbiter, require_document_participant,
 )
 from ..database import get_db
@@ -98,7 +98,7 @@ def compare_document(
     if not versions:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "该文档还没有任何标注版本")
 
-    is_manager = can_manage_document(db, user, doc)
+    is_manager = can_adjudicate_document(db, user, doc)
     if is_manager:
         visible = versions
     else:

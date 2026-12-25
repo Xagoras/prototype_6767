@@ -197,7 +197,10 @@ export const useAnnotationStore = create<AnnotationState>((set, get) => {
           api.get<Guide[]>('/guides'),
         ])
         const docData = doc.data
-        const guide = guides.data.find((g) => g.version === docData.guide_version_snapshot)
+        const baseGuide = guides.data.find((g) => g.version === docData.guide_version_snapshot)
+        const guide = baseGuide && docData.taxonomy
+          ? { ...baseGuide, taxonomy: docData.taxonomy }
+          : baseGuide
         const props = renumber(ver.data.propositions ?? [])
         set({
           doc: docData,

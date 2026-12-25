@@ -4,7 +4,7 @@
     python -m app.seed            # 重置数据库并导入演示数据
     python -m app.seed --keep     # 已存在数据时跳过（幂等）
 
-演示账号（密码统一 demo123）：admin / teacher / stu1 / stu2 / arbiter
+演示账号（密码统一 demo123）：admin / teacher / stu1 / stu2 / arbiter / practice
 """
 import argparse
 import json
@@ -24,23 +24,26 @@ from .services.segmentation import segment_reasoning
 from .services.taxonomy import default_taxonomy
 
 DEMO_USERS = [
-    ("admin", "管理员", True),
-    ("teacher", "王老师", False),
-    ("stu1", "学生甲", False),
-    ("stu2", "学生乙", False),
-    ("arbiter", "裁定员", False),
+    ("admin", "系统管理员", True, ["system_admin"], True),
+    ("teacher", "王老师", False, ["project_manager"], True),
+    ("stu1", "标注员甲", False, ["annotator"], False),
+    ("stu2", "标注员乙", False, ["annotator"], False),
+    ("arbiter", "独立裁定员", False, [], True),
+    ("practice", "练习学生", False, ["practice_student"], False),
 ]
 DEMO_PASSWORD = "demo123"
 
 
 def seed_users(db) -> dict[str, User]:
     users: dict[str, User] = {}
-    for username, display_name, is_admin in DEMO_USERS:
+    for username, display_name, is_admin, roles, can_adjudicate in DEMO_USERS:
         u = User(
             username=username,
             password_hash=hash_password(DEMO_PASSWORD),
             display_name=display_name,
             is_admin=is_admin,
+            roles=roles,
+            can_adjudicate=can_adjudicate,
         )
         db.add(u)
         users[username] = u
@@ -106,7 +109,8 @@ def seed_demo(db, users: dict[str, User], guide: Guide) -> None:
 
     # 分配：stu1/stu2 标注员；teacher 标准答案 + 裁定者
     for uname, role in [("stu1", "annotator"), ("stu2", "annotator"),
-                        ("teacher", "reference"), ("teacher", "arbiter")]:
+                        ("teacher", "reference"), ("teacher", "arbiter"),
+                        ("arbiter", "arbiter")]:
         db.add(Assignment(task_id=task.id, document_id=doc.id,
                           user_id=users[uname].id, role=role,
                           assigned_by=users["admin"].id))
@@ -255,7 +259,7 @@ def run(reset: bool) -> None:
         seed_demo(db, users, guide)
         db.commit()
         print(f"种子完成：用户 {len(users)} 个；指南 {guide.version}（id={guide.id}）；演示任务 1 个")
-        print("演示账号（密码均为 demo123）：admin / teacher / stu1 / stu2 / arbiter")
+        print("演示账号（密码均为 demo123）：admin / teacher / stu1 / stu2 / arbiter / practice")
     finally:
         db.close()
 

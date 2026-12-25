@@ -188,7 +188,7 @@ def list_versions(document_id: int, db: Session = Depends(get_db),
                 Assignment.role == "arbiter")
         .first()
     ) is not None
-    if not (user.is_admin or task.created_by == user.id or is_arbiter):
+    if not (user.is_admin or user.can_adjudicate or task.created_by == user.id or is_arbiter):
         q = q.filter(AnnotationVersion.annotator_id == user.id)
     metas = []
     for v in q.order_by(AnnotationVersion.id).all():

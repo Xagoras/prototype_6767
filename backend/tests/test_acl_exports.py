@@ -38,6 +38,33 @@ def _stranger(client, username):
     return {"Authorization": f"Bearer {r.json()['token']}"}
 
 
+def test_project_manager_without_adjudication_permission_is_forbidden(client, users):
+    response = client.post("/api/auth/register", json={
+        "username": "manager_no_judge", "password": "demo123", "display_name": "负责人",
+    })
+    assert response.status_code == 200
+    headers = {"Authorization": f"Bearer {response.json()['token']}"}
+    from app.database import SessionLocal
+    from app.models import User
+    db = SessionLocal()
+    try:
+        manager = db.query(User).filter(User.username == "manager_no_judge").first()
+        manager.roles = ["project_manager"]
+        db.commit()
+    finally:
+        db.close()
+
+    guide_id = _ensure_guide(client, users["admin"]["headers"])
+    task = client.post("/api/tasks", headers=headers,
+                       json={"name": "负责人无裁定权", "guide_id": guide_id}).json()
+    text = "本院认为，依法成立的合同，自成立时生效。判决如下：支持原告。"
+    doc = client.post(f"/api/tasks/{task['id']}/documents/text", headers=headers,
+                      json={"name": "权限测试文书", "text": text}).json()
+    result = client.post(f"/api/documents/{doc['id']}/adjudicate", headers=headers,
+                         json={"base_version_id": 1, "note": ""})
+    assert result.status_code == 403
+
+
 def test_unrelated_user_cannot_lock_document(client, users):
     doc, _ = _make_doc(client, users, "ACL-导出")
     stranger = _stranger(client, "stranger_export")

@@ -11,7 +11,7 @@ import SegmentationEditor from '../components/common/SegmentationEditor'
 import UploadDropzone from '../components/common/UploadDropzone'
 import { useToast } from '../stores/toastStore'
 import { codePointLength } from '../utils/charIndex'
-import type { Document, Guide, UploadResult, User } from '../types'
+import type { Document, Guide, Taxonomy, UploadResult, User } from '../types'
 
 const STEPS = ['基本信息', '上传文档', '提取校正', '切割确认', '信息与分配']
 
@@ -43,6 +43,8 @@ export default function TaskCreatePage() {
   const [name, setName] = useState('')
   const [guideId, setGuideId] = useState<number | null>(null)
   const [annotatorsPerDoc, setAnnotatorsPerDoc] = useState(2)
+  const [taxonomyText, setTaxonomyText] = useState('')
+  const [taxonomyError, setTaxonomyError] = useState('')
 
   // 步骤 1
   const [pasteText, setPasteText] = useState('')
@@ -62,15 +64,29 @@ export default function TaskCreatePage() {
     setBusy(true)
     setError('')
     try {
-      const r = await api.post('/tasks', { name, guide_id: guideId, annotators_per_doc: annotatorsPerDoc })
+      const taxonomy = JSON.parse(taxonomyText) as Taxonomy
+      if (!Array.isArray(taxonomy.elements) || !Array.isArray(taxonomy.relations)) {
+        setTaxonomyError('标签体系需包含 elements 与 relations 两个数组')
+        return
+      }
+      const r = await api.post('/tasks', { name, guide_id: guideId, annotators_per_doc: annotatorsPerDoc, settings: { taxonomy } })
       setTaskId(r.data.id)
       setStep(1)
       toast.success('任务已创建，请继续上传文档')
     } catch (e) {
-      setError(errMsg(e))
+      if (e instanceof SyntaxError) setTaxonomyError('标签体系 JSON 格式错误')
+      else setError(errMsg(e))
     } finally {
       setBusy(false)
     }
+  }
+
+  const selectGuide = (value: string) => {
+    const nextId = Number(value)
+    const guide = guides.find((item) => item.id === nextId)
+    setGuideId(nextId || null)
+    setTaxonomyText(guide ? JSON.stringify(guide.taxonomy, null, 2) : '')
+    setTaxonomyError('')
   }
 
   const refreshDoc = async (docId: number) => {
@@ -249,13 +265,23 @@ export default function TaskCreatePage() {
                 </div>
                 <div className="form-row">
                   <label>标注指南（任务创建后不可更换）</label>
-                  <select value={guideId ?? ''} onChange={(e) => setGuideId(Number(e.target.value))}>
+                  <select value={guideId ?? ''} onChange={(e) => selectGuide(e.target.value)}>
                     <option value="">请选择</option>
                     {guides.map((g) => (
                       <option key={g.id} value={g.id}>{g.version} — {g.name || '未命名'}{g.is_active ? '（激活）' : ''}</option>
                     ))}
                   </select>
                 </div>
+                {guideId && (() => {
+                  const selectedGuide = guides.find((guide) => guide.id === guideId)
+                  return selectedGuide ? <div className="form-row">
+                    <label>本任务标签体系（已复制指南版本，可按项目需要调整）</label>
+                    <textarea rows={9} value={taxonomyText || JSON.stringify(selectedGuide.taxonomy, null, 2)}
+                      onChange={(event) => { setTaxonomyText(event.target.value); setTaxonomyError('') }}
+                      style={{ fontFamily: 'Consolas, monospace', fontSize: 12 }} />
+                    {taxonomyError && <div className="error">{taxonomyError}</div>}
+                  </div> : null
+                })()}
                 <div className="form-row">
                   <label>每份文档的独立标注人数（双人独立标注默认 2）</label>
                   <input type="number" min={1} max={10} value={annotatorsPerDoc}
@@ -264,6 +290,7 @@ export default function TaskCreatePage() {
                 <button className="primary" disabled={busy || !name.trim() || !guideId} onClick={createTask}>
                   创建任务并继续
                 </button>
+                {error && <div className="error" style={{ marginTop: 8 }}>{error}</div>}
               </>
             )}
           </div>
@@ -386,7 +413,7 @@ export default function TaskCreatePage() {
                 <div className="assign-matrix">
                   <div className="assign-col">
                     <b>标注员</b>
-                    {users.filter((u) => !u.is_admin).map((u) => (
+                    {users.filter((u) => u.is_active && u.roles?.includes('annotator')).map((u) => (
                       <label key={u.id} className="assign-item">
                         <input type="checkbox"
                           checked={assignMap[activeDoc.id]?.['annotator']?.has(u.id) || false}
@@ -397,7 +424,7 @@ export default function TaskCreatePage() {
                   </div>
                   <div className="assign-col">
                     <b>裁定者</b>
-                    {users.filter((u) => !u.is_admin).map((u) => (
+                    {users.filter((u) => u.is_active && (u.can_adjudicate || u.is_admin)).map((u) => (
                       <label key={u.id} className="assign-item">
                         <input type="checkbox"
                           checked={assignMap[activeDoc.id]?.['arbiter']?.has(u.id) || false}
@@ -408,7 +435,7 @@ export default function TaskCreatePage() {
                   </div>
                   <div className="assign-col">
                     <b>标准答案标注者</b>
-                    {users.filter((u) => !u.is_admin).map((u) => (
+                    {users.filter((u) => u.is_active && (u.roles?.includes('project_manager') || u.roles?.includes('annotator') || u.is_admin)).map((u) => (
                       <label key={u.id} className="assign-item">
                         <input type="checkbox"
                           checked={assignMap[activeDoc.id]?.['reference']?.has(u.id) || false}

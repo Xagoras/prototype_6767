@@ -68,3 +68,4 @@ class DocumentOut(BaseModel):
     guide_version: str | None = None
     my_role: str | None = None  # 当前用户在该文档上的角色（annotator/reference/arbiter/creator）
     can_manage: bool = False  # 当前用户可否导出/定稿该文档（管理员、创建者或该文档裁定者）
+    taxonomy: dict | None = None  # 任务专属标签体系快照，未配置时使用绑定指南

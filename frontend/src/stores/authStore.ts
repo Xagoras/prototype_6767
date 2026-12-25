@@ -12,6 +12,7 @@ interface AuthState {
   register: (username: string, password: string, displayName: string) => Promise<void>
   logout: () => void
   fetchMe: () => Promise<void>
+  switchDemoAccount: (username: string) => Promise<void>
 }
 
 export const useAuthStore = create<AuthState>((set) => ({
@@ -47,5 +48,12 @@ export const useAuthStore = create<AuthState>((set) => ({
     } finally {
       set({ loading: false })
     }
+  },
+
+  switchDemoAccount: async (username) => {
+    const res = await authApi.login(username, 'demo123')
+    localStorage.setItem('token', res.data.token)
+    const me = await authApi.me()
+    set({ user: me.data })
   },
 }))

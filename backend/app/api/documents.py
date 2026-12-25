@@ -28,6 +28,10 @@ def _doc_out(db: Session, doc: Document, user: User) -> DocumentOut:
     out.task_name = task.name if task else None
     out.task_status = task.status if task else None
     out.guide_version = doc.guide_version_snapshot
+    guide = db.get(Guide, task.guide_id) if task else None
+    out.taxonomy = (task.settings or {}).get("taxonomy") if task else None
+    if out.taxonomy is None and guide:
+        out.taxonomy = guide.taxonomy
     # 当前用户在该文档上的角色
     assign = (
         db.query(Assignment)
