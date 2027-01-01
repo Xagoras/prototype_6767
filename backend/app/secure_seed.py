@@ -26,6 +26,23 @@ STANDARD_ANSWER = {
 }
 
 
+def _stamp_offsets(content: str, answer: dict) -> dict:
+    """为参考答案补全字符起止偏移（Unicode 码点），供前端定位与比对使用。"""
+    cursor = 0
+    propositions = []
+    for item in answer.get("propositions", []):
+        updated = dict(item)
+        start = content.find(item["text"], cursor)
+        if start == -1:
+            start = content.find(item["text"])
+        if start != -1:
+            updated["char_start"] = start
+            updated["char_end"] = start + len(item["text"])
+            cursor = start + len(item["text"])
+        propositions.append(updated)
+    return {**answer, "propositions": propositions}
+
+
 def seed_secure_demo() -> None:
     db = SessionLocal()
     try:
@@ -50,22 +67,25 @@ def seed_secure_demo() -> None:
             db.add(task)
 
         cases = [
-            ("劳务报酬纠纷练习", DOCUMENT, STANDARD_ANSWER),
-            ("合同履行争议练习", "依法成立的合同受法律保护。原告已履行合同义务，被告未按约支付费用，应承担继续履行责任。", {
-                "propositions": [
-                    {"text": "依法成立的合同受法律保护。", "type_code": "GM", "subtype_code": "GM-L"},
-                    {"text": "原告已履行合同义务", "type_code": "SF"},
-                    {"text": "被告未按约支付费用", "type_code": "SF"},
-                    {"text": "应承担继续履行责任。", "type_code": "SM"},
-                ],
-                "relations": [{"type": "S", "args": [1, 3]}, {"type": "A", "args": [2, 1]}],
-            }),
+            ("劳务报酬纠纷练习", DOCUMENT, _stamp_offsets(DOCUMENT, STANDARD_ANSWER)),
+            ("合同履行争议练习", "依法成立的合同受法律保护。原告已履行合同义务，被告未按约支付费用，应承担继续履行责任。", _stamp_offsets(
+                "依法成立的合同受法律保护。原告已履行合同义务，被告未按约支付费用，应承担继续履行责任。", {
+                    "propositions": [
+                        {"text": "依法成立的合同受法律保护。", "type_code": "GM", "subtype_code": "GM-L"},
+                        {"text": "原告已履行合同义务", "type_code": "SF"},
+                        {"text": "被告未按约支付费用", "type_code": "SF"},
+                        {"text": "应承担继续履行责任。", "type_code": "SM"},
+                    ],
+                    "relations": [{"type": "S", "args": [1, 3]}, {"type": "A", "args": [2, 1]}],
+                })),
         ]
         for title, content, answer in cases:
             case = db.query(PracticeCase).filter_by(title=title).first()
             if case is None:
                 db.add(PracticeCase(title=title, document_content=content,
                                     standard_answer=answer, is_published=True))
+            elif not any("char_start" in item for item in (case.standard_answer or {}).get("propositions", [])):
+                case.standard_answer = answer
         db.commit()
     finally:
         db.close()

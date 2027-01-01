@@ -26,7 +26,8 @@ def test_student_can_only_use_practice_api(client):
     cases = client.get("/api/practice/cases", headers=headers)
     assert cases.status_code == 200
     case = cases.json()[0]
-    payload = {"propositions": [{"text": "学生练习命题", "type_code": "SF"}], "relations": []}
+    text = case["document_content"][:4]
+    payload = {"propositions": [{"text": text, "type_code": "SF", "char_start": 0, "char_end": len(text)}], "relations": []}
     submitted = client.put(f"/api/practice/case/{case['case_id']}", headers=headers,
                            json={"payload": payload, "submitted": True})
     assert submitted.status_code == 200
@@ -45,10 +46,15 @@ def test_labeler_row_scope_and_label_persistence(client):
     assigned = client.get("/api/label/tasks", headers=label_headers).json()
     assert len(assigned) == 1
     task_id = assigned[0]["task_id"]
+    document = assigned[0]["document_content"]
+    first = "依法成立的合同，自成立时生效。"
+    second = "当事人应当按照约定全面履行自己的义务。"
     payload = {
         "propositions": [
-            {"text": "依法成立的合同，自成立时生效。", "type_code": "GM", "subtype_code": "GM-L"},
-            {"text": "当事人应当按照约定全面履行自己的义务。", "type_code": "GM", "subtype_code": "GM-L"},
+            {"text": first, "type_code": "GM", "subtype_code": "GM-L",
+             "char_start": document.index(first), "char_end": document.index(first) + len(first)},
+            {"text": second, "type_code": "GM", "subtype_code": "GM-L",
+             "char_start": document.index(second), "char_end": document.index(second) + len(second)},
         ],
         "relations": [{"type": "S", "args": [0, 1]}],
     }

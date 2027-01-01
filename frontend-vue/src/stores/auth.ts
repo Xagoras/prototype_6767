@@ -20,6 +20,15 @@ export const useAuthStore = defineStore('auth', {
   getters: {
     hasRole: (state) => (roles: Role[]) => roles.some((role) => state.user?.roles.includes(role)),
     isReviewer: (state) => Boolean(state.user?.review_permit),
+    /** 当前账号的默认工作区（与侧栏可见入口顺序保持一致）。 */
+    homePath: (state): string => {
+      const roles = state.user?.roles ?? []
+      if (roles.includes('project_leader') || roles.includes('admin')) return '/tasks'
+      if (roles.includes('labeler')) return '/label/tasks'
+      if (roles.includes('student')) return '/practice'
+      if (state.user?.review_permit) return '/review'
+      return '/403'
+    },
   },
   actions: {
     async login(username: string, password: string) {

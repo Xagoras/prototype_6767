@@ -11,19 +11,25 @@ from sqlalchemy.orm import Session
 from ..auth import create_access_token, get_current_user, hash_password, verify_password
 from ..config import MAX_UPLOAD_SIZE
 from ..database import get_db
+from ..label_taxonomy import (
+    GM_SUBTYPES, NON_PROP_TYPES, PROP_TYPES, RELATION_TYPES, SM_SUBTYPES,
+    taxonomy_payload,
+)
 from ..models import (
     FormalAnnotation, PracticeCase, PracticeDraft, SecureExportRecord,
-    SecureTask, User,
+    SecureTask, User, UserLlmSetting,
 )
+from ..services import llm_provider
+from ..services.argument_commentary import generate_commentary
+from ..services.llm_preannotate import suggest_with_llm
+from ..services.counterfactual import analyze_counterfactual, simulate_remove
 from ..services.parser import parse_file
+from ..services.preannotate import suggest_annotations
+from ..services.suggestion_eval import evaluate_suggestions
 
 router = APIRouter()
 
 ROLES = {"admin", "project_leader", "labeler", "student"}
-PROP_TYPES = {"SF", "GF", "SM", "GM"}
-NON_PROP_TYPES = {"IS", "AS", "SS", "JG", "JD", "Non-O"}
-GM_SUBTYPES = {"GM-L", "GM-I", "GM-U", "GM-M", "GM-O"}
-RELATION_TYPES = {"S", "A", "J", "M", "I"}
 
 
 class LoginBody(BaseModel):
@@ -73,6 +79,27 @@ class PracticeBody(BaseModel):
     submitted: bool = False
 
 
+class CounterfactualBody(BaseModel):
+    payload: dict[str, Any]
+    action: dict[str, Any] | None = None
+
+
+class CommentaryBody(BaseModel):
+    payload: dict[str, Any]
+    use_llm: bool = False
+
+
+class EvaluationBody(BaseModel):
+    payload: dict[str, Any]
+
+
+class LlmConfigBody(BaseModel):
+    base_url: str = Field(min_length=1, max_length=500)
+    model: str = Field(min_length=1, max_length=200)
+    api_key: str | None = Field(default=None, max_length=4096)
+    timeout_sec: int = Field(default=15, ge=3, le=120)
+
+
 def deny(message: str = "禁止访问") -> None:
     raise HTTPException(status.HTTP_403_FORBIDDEN, message)
 
@@ -117,7 +144,8 @@ def reviewer_task(db: Session, user: User, task_id: int) -> SecureTask:
     return task
 
 
-def validate_annotation(payload: dict[str, Any]) -> None:
+def validate_annotation(payload: dict[str, Any], document_content: str | None = None,
+                        require_offsets: bool = False) -> None:
     if len(json.dumps(payload, ensure_ascii=False)) > 2_000_000:
         raise HTTPException(status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, "标注内容超过 2MB 限制")
     propositions = payload.get("propositions", [])
@@ -133,11 +161,32 @@ def validate_annotation(payload: dict[str, Any]) -> None:
         subtype = item.get("subtype_code") or item.get("subtype")
         allowed = PROP_TYPES | NON_PROP_TYPES
         if not isinstance(code, str) or code not in allowed:
-            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "命题标签不在允许的标签体系内")
-        if code == "GM" and (not isinstance(subtype, str) or subtype not in GM_SUBTYPES):
-            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "GM 命题必须选择有效二级标签")
-        if code != "GM" and subtype:
-            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "只有 GM 命题允许二级标签")
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "要素标签不在允许的标签体系内")
+        if code == "GM":
+            if not isinstance(subtype, str) or subtype not in GM_SUBTYPES:
+                raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "GM 要素必须选择有效二级标签")
+        elif code == "SM":
+            if subtype and (not isinstance(subtype, str) or subtype not in SM_SUBTYPES):
+                raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "SM 要素二级标签只能是 SM-C")
+        elif subtype:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "只有 GM/SM 要素允许二级标签")
+
+        start = item.get("char_start")
+        end = item.get("char_end")
+        if start is None or end is None:
+            if require_offsets:
+                raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "要素缺少字符起止偏移 char_start/char_end")
+        else:
+            if (isinstance(start, bool) or isinstance(end, bool)
+                    or not isinstance(start, int) or not isinstance(end, int)):
+                raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "字符偏移必须是整数")
+            if start < 0 or end <= start:
+                raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "字符偏移范围无效")
+            if document_content is not None:
+                if end > len(document_content):
+                    raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "字符偏移超出裁判理由原文范围")
+                if document_content[start:end] != item["text"]:
+                    raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "要素文本与原文对应区间不一致")
     def validate_relation(relation: Any, depth: int = 0) -> None:
         if (depth > 24 or not isinstance(relation, dict)
             or not isinstance(relation.get("type"), str)
@@ -174,6 +223,73 @@ def me(user: User = Depends(get_current_user)):
             "status": user.status}
 
 
+@router.get("/taxonomy")
+def get_taxonomy(user: User = Depends(get_current_user)):
+    return taxonomy_payload()
+
+
+def _user_llm_settings(db: Session, user: User) -> dict | None:
+    row = db.query(UserLlmSetting).filter_by(user_id=user.id).first()
+    if row is None:
+        return None
+    return {"base_url": row.base_url, "model": row.model,
+            "api_key": row.api_key or "", "timeout": row.timeout_sec}
+
+
+def _llm_config_view(db: Session, user: User) -> dict:
+    """返回当前账号的 LLM 配置视图：绝不回显 api_key，只给出是否已设置。"""
+    row = db.query(UserLlmSetting).filter_by(user_id=user.id).first()
+    effective = llm_provider.resolve_settings(_user_llm_settings(db, user))
+    return {
+        "configured": llm_provider.is_configured(effective),
+        "source": effective["source"],
+        "base_url": row.base_url if row is not None else effective["base_url"],
+        "model": row.model if row is not None else effective["model"],
+        "timeout_sec": row.timeout_sec if row is not None else max(1, int(round(effective["timeout"]))),
+        "api_key_set": bool(effective.get("api_key")),
+        "user_saved": row is not None,
+    }
+
+
+@router.get("/llm/config")
+def get_llm_config(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    return _llm_config_view(db, user)
+
+
+@router.put("/llm/config")
+def save_llm_config(body: LlmConfigBody, db: Session = Depends(get_db),
+                    user: User = Depends(get_current_user)):
+    base_url = body.base_url.strip().rstrip("/")
+    model = body.model.strip()
+    if not base_url.lower().startswith(("http://", "https://")):
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "LLM 接口地址需以 http:// 或 https:// 开头")
+    if not model:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "模型名称不能为空")
+    row = db.query(UserLlmSetting).filter_by(user_id=user.id).first()
+    if row is None:
+        row = UserLlmSetting(user_id=user.id, base_url=base_url, model=model,
+                             api_key=(body.api_key or "").strip(), timeout_sec=body.timeout_sec)
+        db.add(row)
+    else:
+        row.base_url = base_url
+        row.model = model
+        row.timeout_sec = body.timeout_sec
+        # api_key 为 None（未提交）表示保持原有 Key；显式传空串表示清空
+        if body.api_key is not None:
+            row.api_key = body.api_key.strip()
+    db.commit()
+    return _llm_config_view(db, user)
+
+
+@router.delete("/llm/config")
+def delete_llm_config(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    row = db.query(UserLlmSetting).filter_by(user_id=user.id).first()
+    if row is not None:
+        db.delete(row)
+        db.commit()
+    return _llm_config_view(db, user)
+
+
 @router.get("/user")
 def list_users(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     require_roles(user, "admin")
@@ -186,6 +302,8 @@ def list_users(db: Session = Depends(get_db), user: User = Depends(get_current_u
 @router.post("/user", status_code=status.HTTP_201_CREATED)
 def create_user(body: UserCreateBody, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     require_roles(user, "admin")
+    if not body.roles and not body.review_permit:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "账号至少需要一个角色或附加裁定权限")
     if db.query(User).filter(User.username == body.username).first():
         raise HTTPException(status.HTTP_409_CONFLICT, "账号已存在")
     record = User(username=body.username, password_hash=hash_password(body.password),
@@ -244,7 +362,12 @@ def _task_json(task: SecureTask) -> dict:
 @router.post("/task", status_code=status.HTTP_201_CREATED)
 def create_task(body: TaskCreateBody, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     require_roles(user, "admin", "project_leader")
-    task = SecureTask(name=body.name, document_content=body.document_content,
+    name = body.name.strip()
+    if not name:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "任务名称不能为空")
+    if not body.document_content.strip():
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "判决理由文本不能为空")
+    task = SecureTask(name=name, document_content=body.document_content,
                       created_by=user.id, status="created")
     db.add(task)
     db.commit()
@@ -267,6 +390,8 @@ def assignment_candidates(db: Session = Depends(get_db), user: User = Depends(ge
 async def upload_document(task_id: int, file: UploadFile, db: Session = Depends(get_db),
                           user: User = Depends(get_current_user)):
     task = leader_task(db, user, task_id)
+    if task.status == "finalized" or db.query(FormalAnnotation).filter_by(task_id=task.id).first() is not None:
+        raise HTTPException(status.HTTP_409_CONFLICT, "任务已有标注或定稿数据，不能替换文书；如需更换请新建任务")
     data = await file.read(MAX_UPLOAD_SIZE + 1)
     if len(data) > MAX_UPLOAD_SIZE:
         raise HTTPException(status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, "文件最大 10MB")
@@ -296,9 +421,25 @@ def assign_task(task_id: int, body: AssignmentBody,
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "裁定人员必须启用并拥有 review_permit")
     task.assign_label_users = sorted(set(body.label_user_ids))
     task.assign_review_users = sorted(set(body.review_user_ids))
-    task.status = "assigned"
+    # 已有终版的保持 finalized，避免重新分配后导出入口被误判为不可导出
+    has_final = db.query(FormalAnnotation).filter_by(task_id=task.id, is_final=True).first() is not None
+    if not has_final and task.status != "finalized":
+        task.status = "assigned"
     db.commit()
     return _task_json(task)
+
+
+@router.delete("/task/{task_id}")
+def delete_task(task_id: int, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    """删除任务（仅管理员或任务创建者）：级联清理标注版本、终版与导出记录。"""
+    task = leader_task(db, user, task_id)
+    task_name = task.name
+    removed_annotations = db.query(FormalAnnotation).filter_by(task_id=task.id).delete(synchronize_session=False)
+    removed_exports = db.query(SecureExportRecord).filter_by(task_id=task.id).delete(synchronize_session=False)
+    db.delete(task)
+    db.commit()
+    return {"deleted": True, "task_id": task_id, "task_name": task_name,
+            "removed_annotations": removed_annotations, "removed_export_records": removed_exports}
 
 
 @router.get("/label/tasks")
@@ -317,11 +458,132 @@ def get_label(task_id: int, db: Session = Depends(get_db), user: User = Depends(
             "submitted": bool(annotation.submitted) if hasattr(annotation, "submitted") else False}
 
 
+@router.get("/label/task/{task_id}/suggestions")
+def label_suggestions(task_id: int, use_llm: bool = False,
+                      db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    task = labeler_task(db, user, task_id)
+    rules = suggest_annotations(task.document_content)
+    if not use_llm:
+        return {**rules, "engine": "rules"}
+    settings = llm_provider.resolve_settings(_user_llm_settings(db, user))
+    if not llm_provider.is_configured(settings):
+        return {**rules, "engine": "rules",
+                "fallback_reason": "当前账号尚未配置大模型（接口地址 / 模型），已使用规则引擎"}
+    try:
+        return suggest_with_llm(task.document_content, settings)
+    except Exception as exc:  # noqa: BLE001 - 大模型预标注失败一律回退规则引擎
+        return {**rules, "engine": "rules",
+                "fallback_reason": f"大模型预标注失败，已回退规则引擎：{exc}"}
+
+
+@router.post("/label/task/{task_id}/counterfactual")
+def label_counterfactual(task_id: int, body: CounterfactualBody,
+                         db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    task = labeler_task(db, user, task_id)
+    validate_annotation(body.payload, task.document_content, require_offsets=True)
+    result = analyze_counterfactual(body.payload)
+    if body.action is not None:
+        try:
+            result["scenario"] = simulate_remove(body.payload, body.action)
+        except ValueError as exc:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from exc
+    return result
+
+
+@router.post("/label/task/{task_id}/commentary")
+def label_commentary(task_id: int, body: CommentaryBody,
+                     db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    task = labeler_task(db, user, task_id)
+    validate_annotation(body.payload, task.document_content, require_offsets=True)
+    settings = llm_provider.resolve_settings(_user_llm_settings(db, user))
+    return generate_commentary(body.payload, use_llm=body.use_llm, llm_settings=settings)
+
+
+@router.post("/label/task/{task_id}/suggestion-evaluation")
+def label_suggestion_evaluation(task_id: int, body: EvaluationBody,
+                                db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    task = labeler_task(db, user, task_id)
+    validate_annotation(body.payload, task.document_content, require_offsets=True)
+    return evaluate_suggestions(task.document_content, body.payload)
+
+
+@router.get("/evaluation/suggestions")
+def suggestion_evaluation_summary(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    require_roles(user, "admin", "project_leader")
+    query = db.query(SecureTask)
+    if not user.is_admin and "admin" not in (user.roles or []):
+        query = query.filter(SecureTask.created_by == user.id)
+    overview = {
+        "total_tasks": 0, "element_total": 0, "element_adopted": 0,
+        "element_modified": 0, "element_ignored": 0,
+        "relation_total": 0, "relation_adopted": 0, "relation_ignored": 0,
+        "manual_extras": 0,
+    }
+    label_totals: dict[str, dict[str, int]] = {}
+    task_rows = []
+    for task in query.order_by(SecureTask.id).all():
+        final = db.query(FormalAnnotation).filter_by(task_id=task.id, is_final=True).first()
+        if final is None:
+            continue
+        result = evaluate_suggestions(task.document_content, final.payload or {})
+        elements = result["elements"]
+        relations = result["relations"]
+        overview["total_tasks"] += 1
+        overview["element_total"] += elements["total"]
+        overview["element_adopted"] += elements["adopted"]
+        overview["element_modified"] += elements["label_modified"]
+        overview["element_ignored"] += elements["ignored"]
+        overview["relation_total"] += relations["total"]
+        overview["relation_adopted"] += relations["adopted"]
+        overview["relation_ignored"] += relations["ignored"]
+        overview["manual_extras"] += result["manual_extras"]
+        for item in elements["by_label"]:
+            bucket = label_totals.setdefault(item["label"], {
+                "total": 0, "adopted": 0, "label_modified": 0, "ignored": 0,
+            })
+            bucket["total"] += item["total"]
+            bucket["adopted"] += item["adopted"]
+            bucket["label_modified"] += item["label_modified"]
+            bucket["ignored"] += item["ignored"]
+        task_rows.append({
+            "task_id": task.id,
+            "task_name": task.name,
+            "element_total": elements["total"],
+            "element_adopted": elements["adopted"],
+            "element_modified": elements["label_modified"],
+            "element_ignored": elements["ignored"],
+            "acceptance_rate": elements["acceptance_rate"],
+            "modification_rate": elements["modification_rate"],
+            "relation_total": relations["total"],
+            "relation_adopted": relations["adopted"],
+            "relation_ignored": relations["ignored"],
+            "relation_acceptance_rate": relations["acceptance_rate"],
+            "manual_extras": result["manual_extras"],
+        })
+    def rate(part: int, total: int) -> float:
+        return round(part / total, 4) if total else 0.0
+    overview["acceptance_rate"] = rate(overview["element_adopted"], overview["element_total"])
+    overview["modification_rate"] = rate(overview["element_modified"], overview["element_total"])
+    overview["relation_acceptance_rate"] = rate(overview["relation_adopted"], overview["relation_total"])
+    by_label = []
+    for label in sorted(label_totals):
+        bucket = label_totals[label]
+        by_label.append({
+            "label": label,
+            "total": bucket["total"],
+            "adopted": bucket["adopted"],
+            "label_modified": bucket["label_modified"],
+            "ignored": bucket["ignored"],
+            "acceptance_rate": rate(bucket["adopted"], bucket["total"]),
+        })
+    return {"overview": overview, "by_label": by_label, "tasks": task_rows}
+
+
 @router.put("/label/task/{task_id}")
 def save_label(task_id: int, body: LabelBody,
                db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     task = labeler_task(db, user, task_id)
-    validate_annotation(body.payload)
+    validate_annotation(body.payload, task.document_content, require_offsets=True)
     annotation = db.query(FormalAnnotation).filter_by(task_id=task.id, user_id=user.id, is_final=False).first()
     if annotation is not None and annotation.submitted:
         raise HTTPException(status.HTTP_409_CONFLICT, "已提交的标注版本为只读")
@@ -367,7 +629,7 @@ def save_final(task_id: int, body: ReviewBody,
         payload = body.payload if body.payload is not None else source.payload
     else:
         payload = body.payload or {}
-    validate_annotation(payload)
+    validate_annotation(payload, task.document_content, require_offsets=True)
     final = db.query(FormalAnnotation).filter_by(task_id=task.id, is_final=True).first()
     if final is None:
         final = FormalAnnotation(task_id=task.id, user_id=user.id, is_final=True)
@@ -407,7 +669,7 @@ def save_practice(case_id: int, body: PracticeBody,
     case = db.get(PracticeCase, case_id)
     if case is None or not case.is_published:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "练习案例不存在")
-    validate_annotation(body.payload)
+    validate_annotation(body.payload, case.document_content, require_offsets=True)
     draft = db.query(PracticeDraft).filter_by(case_id=case.id, student_id=user.id).first()
     if draft is None:
         draft = PracticeDraft(case_id=case.id, student_id=user.id)
