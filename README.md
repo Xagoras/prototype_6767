@@ -59,6 +59,7 @@ Pop-Location
 - 学生只能访问 `/api/practice/*`。`practice_cases` 与 `practice_drafts` 独立于正式任务和标注表，正式数据 API 对学生返回 403。
 - 裁定 API 必须同时满足 `review_permit=True` 和任务 `assign_review_users` 包含当前用户 ID；仅有项目负责人角色不自动获得裁定权限。
 - 正式标注提交后由服务端锁为只读；导出只允许管理员或任务创建者读取已确认终版，并写入导出记录。
+- 「论证讲评 → 使用大模型增强」与「智能预标注 → 使用大模型生成候选」所用的接口地址、模型、API Key 按账号保存在 `user_llm_settings` 表，接口只返回是否已设置 Key，从不回显 Key 明文；每个账号只能读写自己的配置。未配置账号不会发起模型请求：讲评回退离线模板、预标注回退规则引擎；环境变量 `LLM_*` 作为系统默认回退。
 - 老 React 业务 API 不再注册到应用，避免旧权限实现绕过新规则。健康检查和心跳接口不返回业务数据。
 
 ## 核心流程
@@ -71,17 +72,20 @@ Pop-Location
 
 标注工作台用可拖拽分隔线调整四区大小：裁判理由原文、命题列表、关系操作、论证图示；图中命题节点可拖拽。非命题标签为 IS、AS、SS、JG、JD、Non-O；GM 子标签为 GM-L、GM-I、GM-U、GM-M、GM-O。
 
+工作台的「智能辅助 ▾」提供：论证讲评（默认离线模板）、反事实分析、预标注评测、「大模型配置…」。智能预标注默认使用规则引擎；在预标注弹窗中开启「使用大模型生成候选」后改用当前账号的大模型配置生成候选（带标签、置信度、理由；服务端校验文本可逐字定位、标签合法后返回），调用失败或超时自动回退规则引擎并提示原因。讲评点击「使用大模型增强」时，若当前账号尚未配置大模型会先弹出配置窗口（OpenAI 兼容接口地址 / 模型 / API Key / 超时）；保存后按账号记住，下次直接调用，可在「大模型设置」中修改或清除，失败回退离线模板。
+
 ## API 范围
 
 | 路径 | 功能权限 | 数据权限 |
 |---|---|---|
 | `POST /api/auth/login`、`GET /api/auth/me` | 登录 / 当前认证账号 | 后端从 user 表读取角色与状态 |
 | `/api/user/*` | 仅 `admin` | 管理员操作用户记录；不能停用当前账号 |
-| `/api/task/*` | `admin` 或 `project_leader` | 负责人仅访问自己创建的任务 |
+| `/api/task/*` | `admin` 或 `project_leader` | 负责人仅访问自己创建的任务；`DELETE /api/task/{id}` 仅管理员或创建者，级联删除该任务的标注版本、终版与导出记录 |
 | `/api/label/*` | `labeler` | 任务 `assign_label_users` 必须包含本人 |
 | `/api/review/*` | `review_permit=True` | 任务 `assign_review_users` 必须包含本人 |
 | `/api/practice/*` | `student` | 草稿查询始终附加当前学生 ID |
 | `/api/export/*` | `admin` 或 `project_leader` | 负责人只能导出自己创建且已有终版的任务 |
+| `/api/llm/config`（GET/PUT/DELETE） | 已登录账号 | 只读写本人 LLM 配置；API Key 不回显；环境变量 `LLM_*` 为默认回退 |
 
 请求需携带 `Authorization: Bearer <access_token>`。未认证返回 401；已登录但角色或行权限不足返回 403。
 
@@ -91,14 +95,20 @@ Pop-Location
 
 ```powershell
 Push-Location backend
-..\.venv\Scripts\python.exe -m pytest tests/test_secure_api.py -q
+..\.venv\Scripts\python.exe -m pytest tests/test_v12_base.py tests/test_preannotate.py `
+  tests/test_secure_api.py tests/test_counterfactual.py tests/test_commentary.py `
+  tests/test_suggestion_eval.py tests/test_task_guards.py tests/test_llm_config.py `
+  tests/test_llm_preannotate.py -q
 Pop-Location
 ```
 
-检查前端类型和生产构建：
+V3.1 相关后端测试共 9 个文件、57 个用例（v1.2 地基、规则预标注、安全 API、反事实、讲评与提示词、预标注评测、任务守卫与删除、账号级大模型配置、大模型预标注）。`tests/` 下的 `test_flow.py`、`test_e2e_demo.py`、`test_acl_*.py`、`test_batch*.py` 属于已下线的旧 React API 套件，不在验证范围。
+
+检查前端单元测试、类型和生产构建：
 
 ```powershell
 Push-Location frontend-vue
+npm test
 npm run build
 npm audit
 Pop-Location

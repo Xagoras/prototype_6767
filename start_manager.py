@@ -138,8 +138,11 @@ def main() -> int:
     print("-" * 46)
 
     # 4. 心跳监控
+    # 仅在至少收到过一次网页心跳后才启用“网页关闭自动停服”：
+    # 浏览器加载慢、被拦截或自动打开失败时，服务不会被 12 秒超时误停。
     if HEARTBEAT_FILE.exists():
         HEARTBEAT_FILE.unlink()
+    ever_beat = False
     try:
         while True:
             time.sleep(CHECK_INTERVAL)
@@ -152,7 +155,9 @@ def main() -> int:
                     last_beat = float(HEARTBEAT_FILE.read_text().strip())
                 except ValueError:
                     pass
-            if time.time() - last_beat > HEARTBEAT_TIMEOUT:
+            if last_beat > 0:
+                ever_beat = True
+            if ever_beat and time.time() - last_beat > HEARTBEAT_TIMEOUT:
                 print("\n  检测到网页已关闭，正在停止前后端服务…")
                 break
     except KeyboardInterrupt:

@@ -1,7 +1,7 @@
 """单独的演示业务表：正式任务/标注与学生练习完全分离。"""
 from datetime import datetime, timezone
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, JSON, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, JSON, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from ..database import Base
@@ -64,3 +64,18 @@ class SecureExportRecord(Base):
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
     format: Mapped[str] = mapped_column(String(24))
     created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc))
+
+
+class UserLlmSetting(Base):
+    """账号级 LLM 配置：用于「AI 论证讲评 → 使用 LLM 增强」，按用户隔离保存。"""
+
+    __tablename__ = "user_llm_settings"
+    __table_args__ = (UniqueConstraint("user_id", name="uq_user_llm_setting_user"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    base_url: Mapped[str] = mapped_column(String(500))
+    model: Mapped[str] = mapped_column(String(200))
+    api_key: Mapped[str] = mapped_column(Text, default="")
+    timeout_sec: Mapped[int] = mapped_column(Integer, default=15)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc))

@@ -18,11 +18,13 @@ const demos = [
   { username: 'student', role: '练习学生' },
 ]
 async function submit() {
+  if (busy.value) return
   error.value = ''
   busy.value = true
   try {
-    await auth.login(username.value, password.value)
-    const next = typeof route.query.redirect === 'string' ? route.query.redirect : auth.user?.roles.includes('student') ? '/practice' : auth.user?.roles.includes('labeler') ? '/label/tasks' : '/tasks'
+    await auth.login(username.value.trim(), password.value)
+    const redirect = route.query.redirect
+    const next = typeof redirect === 'string' && redirect.startsWith('/') && !redirect.startsWith('//') ? redirect : auth.homePath
     await router.replace(next)
   } catch (reason) {
     error.value = String(apiError(reason))
@@ -48,7 +50,7 @@ function pickDemo(account: string) {
         <el-button type="primary" size="large" class="login-submit" :loading="busy" @click="submit">验证身份 <span>→</span></el-button>
       </el-form>
       <div class="demo-title"><span>演示账号</span><i>统一密码 123456</i></div>
-      <button v-for="demo in demos" :key="demo.username" class="demo-row" type="button" @click="pickDemo(demo.username)"><span>{{ demo.role }}</span><b>{{ demo.username }} <span>↗</span></b></button>
+      <button v-for="demo in demos" :key="demo.username" class="demo-row" type="button" :disabled="busy" @click="pickDemo(demo.username)"><span>{{ demo.role }}</span><b>{{ demo.username }} <span>↗</span></b></button>
       <p class="login-note">角色与附加裁定权限由服务端数据库决定，客户端不提交权限声明。</p>
     </div></section>
   </main>

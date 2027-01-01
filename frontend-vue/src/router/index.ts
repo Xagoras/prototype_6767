@@ -21,7 +21,7 @@ const router = createRouter({
     { path: '/login', component: LoginView, meta: { public: true } },
     { path: '/403', component: ForbiddenView, meta: { public: true } },
     {
-      path: '/', component: AppLayout, redirect: '/tasks', children: [
+      path: '/', component: AppLayout, children: [
         { path: 'users', component: AdminUsersView, meta: { roles: ['admin'] } },
         { path: 'tasks', component: LeaderTasksView, meta: { roles: ['admin', 'project_leader'] } },
         { path: 'label/tasks/:taskId', component: LabelWorkView, meta: { roles: ['labeler'] } },
@@ -45,6 +45,8 @@ router.beforeEach(async (to) => {
     auth.logout()
     return '/login'
   }
+  // 根路径按当前账号角色落到各自默认工作区（学生/标注员不会误入负责人页面）
+  if (to.path === '/') return auth.homePath
   if (to.meta.roles?.length && !auth.hasRole(to.meta.roles)) return '/403'
   if (to.meta.reviewPermit && !auth.isReviewer) return '/403'
   return true
